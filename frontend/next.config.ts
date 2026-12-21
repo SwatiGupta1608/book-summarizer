@@ -1,9 +1,8 @@
 import type { NextConfig } from "next";
 
 const nextConfig: NextConfig = {
-  /* config options here */
-  cacheComponents: true,
-  partialPrefetching: true,
+  // Bundle only what `next start` needs into .next/standalone -> small Docker image.
+  output: "standalone",
   turbopack: {
     rules: {
       "*.css": {

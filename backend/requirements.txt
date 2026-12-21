@@ -1,0 +1,20 @@
+# Web API
+fastapi>=0.115
+uvicorn[standard]>=0.32
+python-multipart>=0.0.12   # multipart/form-data uploads
+# Config & validation
+pydantic-settings>=2.6
+email-validator>=2.2
+# Database
+sqlalchemy>=2.0.36
+psycopg[binary]>=3.2
+pgvector>=0.3.6
+# Auth
+bcrypt>=4.2
+pyjwt>=2.10
+# Documents & AI
+pypdf>=5.1
+openai>=1.55
+# Tests
+pytest>=8.3
+httpx>=0.27

@@ -1,0 +1,20 @@
+# Local development database only: PostgreSQL 17 with the pgvector extension.
+# Start:  docker compose up -d      Stop: docker compose down   (data stays in the volume)
+services:
+  db:
+    image: pgvector/pgvector:pg17
+    environment:
+      POSTGRES_USER: books
+      POSTGRES_PASSWORD: books
+      POSTGRES_DB: books
+    ports:
+      - "5433:5432"   # 5433 on the host so it never clashes with a locally installed Postgres
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U books -d books"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+volumes:
+  pgdata:
