@@ -13,6 +13,19 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 BACKEND_DIR = Path(__file__).resolve().parent.parent
 
 
+def is_unset(value: str) -> bool:
+    """Empty, or still the template placeholder (e.g. "<your-key>", "https://<your-resource>...")."""
+    return not value.strip() or "<" in value or ">" in value
+
+
+AZURE_REQUIRED = (
+    "azure_openai_endpoint",
+    "azure_openai_api_key",
+    "azure_openai_chat_deployment",
+    "azure_openai_embedding_deployment",
+)
+
+
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(env_file=BACKEND_DIR / ".env", extra="ignore", hide_input_in_errors=True)
 
@@ -39,6 +52,8 @@ class Settings(BaseSettings):
     azure_openai_api_version: str = "2024-10-21"
     azure_openai_chat_deployment: str = ""
     azure_openai_embedding_deployment: str = ""
+    azure_openai_max_retries: int = 6        # SDK retries 429/5xx, honouring Retry-After
+    azure_openai_timeout_seconds: int = 120
     embedding_dim: int = 1536  # must match vector(1536) in migrations/001_init.sql
 
     # --- summarization ---
@@ -61,16 +76,11 @@ class Settings(BaseSettings):
         if self.ai_provider == "azure":
             missing = [
                 name
-                for name in (
-                    "azure_openai_endpoint",
-                    "azure_openai_api_key",
-                    "azure_openai_chat_deployment",
-                    "azure_openai_embedding_deployment",
-                )
-                if not getattr(self, name)
+                for name in AZURE_REQUIRED
+                if is_unset(getattr(self, name))
             ]
             if missing:
-                raise ValueError(f"AI_PROVIDER=azure but these are not set: {', '.join(m.upper() for m in missing)}")
+                raise ValueError(f"AI_PROVIDER=azure but these are not set (or still placeholders): {', '.join(m.upper() for m in missing)}")
         # A relative UPLOAD_DIR means "relative to backend/", never to the current
         # shell directory, so the API and the worker always agree on it.
         if not self.upload_dir.is_absolute():

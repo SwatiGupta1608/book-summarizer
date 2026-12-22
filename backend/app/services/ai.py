@@ -34,11 +34,14 @@ EMBED_BATCH = 64
 
 
 class AIServiceError(Exception):
-    """The model service failed. `status` is the HTTP code the API should return."""
+    """The model service failed. `status` is the HTTP code the API should return.
+    `retryable=False` means trying again cannot help (bad key, unknown deployment,
+    request rejected), so ingestion fails the book at once instead of retrying."""
 
-    def __init__(self, message: str, status: int = 502):
+    def __init__(self, message: str, status: int = 502, retryable: bool = True):
         super().__init__(message)
         self.status = status
+        self.retryable = retryable
 
 
 @dataclass
@@ -49,17 +52,20 @@ class Usage:
 
 # ---------------------------------------------------------------- providers
 class AzureProvider:
-    def __init__(self):
+    def __init__(self, client: openai.AzureOpenAI | None = None):
         s = get_settings()
+        self.chat_model = s.azure_openai_chat_deployment
+        self.embed_model = s.azure_openai_embedding_deployment
+        if client is not None:  # tests inject a client with a mock HTTP transport
+            self.client = client
+            return
         self.client = openai.AzureOpenAI(
             azure_endpoint=s.azure_openai_endpoint,
             api_key=s.azure_openai_api_key,
             api_version=s.azure_openai_api_version,
-            max_retries=3,  # SDK retries 429/5xx with exponential backoff
-            timeout=120,
+            max_retries=s.azure_openai_max_retries,  # 429/5xx: exponential backoff, honours Retry-After
+            timeout=s.azure_openai_timeout_seconds,
         )
-        self.chat_model = s.azure_openai_chat_deployment
-        self.embed_model = s.azure_openai_embedding_deployment
 
     def embed(self, texts: list[str]) -> tuple[list[list[float]], Usage]:
         resp = self.client.embeddings.create(model=self.embed_model, input=texts)
@@ -82,9 +88,9 @@ class FakeProvider:
     embed: hashed bag of content words (stopwords dropped, repeats damped), so
            retrieval is lexical but real - rare names in a question find the
            passage that contains them.
-    chat:  deterministic text built from the prompt; answers quote the excerpt
-           sentence that shares the most words with the question and cite that
-           excerpt's page label.
+    chat:  deterministic text built from the prompt; answers quote the pair of
+           consecutive sentences that shares the most words with the question and
+           cite that excerpt's page label.
     """
 
     chat_model = "fake-chat"
@@ -119,10 +125,12 @@ class FakeProvider:
         best = (0, "", "")
         # Each excerpt starts with a header like "Excerpt 2 (converted pages 3-4):"
         for m in re.finditer(r"Excerpt \d+ \(((?:converted )?)pages? ([\d-]+)\):\n(.*?)(?=\n\nExcerpt \d+ \(|\Z)", source, re.S):
-            for sentence in re.split(r"(?<=[.!?])\s+", m.group(3)):
-                score = len(keywords & set(self._terms(sentence)))
+            sentences = re.split(r"(?<=[.!?])\s+", m.group(3))
+            for i in range(len(sentences)):  # windows of up to two consecutive sentences
+                window = " ".join(sentences[i : i + 2]).strip()
+                score = len(keywords & set(self._terms(window)))
                 if score > best[0]:
-                    best = (score, sentence.strip(), f"{m.group(1)}p. {m.group(2)}")
+                    best = (score, window, f"{m.group(1)}p. {m.group(2)}")
         if best[0] < 2:  # fewer than two question words in any sentence: treat as absent
             return "[Offline fake answer] The book doesn't provide enough information to answer that."
         return f'[Offline fake answer] The most relevant passage says: "{best[1]}" [{best[2]}]'
@@ -146,6 +154,16 @@ class FakeProvider:
 @lru_cache
 def get_provider() -> AzureProvider | FakeProvider:
     return AzureProvider() if get_settings().ai_provider == "azure" else FakeProvider()
+
+
+def _describe(e: Exception) -> str:
+    """Error summary for logs/llm_calls: class, HTTP status and error code - never request data."""
+    code = None
+    body = getattr(e, "body", None)
+    if isinstance(body, dict):  # Azure: {"error": {"code": "DeploymentNotFound", ...}} or {"code": ...}
+        err = body.get("error")
+        code = err.get("code") if isinstance(err, dict) else body.get("code")
+    return f"{type(e).__name__} status={getattr(e, 'status_code', None)} code={code}"
 
 
 # ---------------------------------------------------------------- facade
@@ -175,10 +193,22 @@ class AI:
         try:
             result, usage = fn()
         except openai.RateLimitError as e:
-            self._record(purpose, model, Usage(), start, error=str(e))
+            self._record(purpose, model, Usage(), start, error=_describe(e))
             raise AIServiceError("The AI service is busy. Please try again in a minute.", status=503) from e
-        except openai.OpenAIError as e:
-            self._record(purpose, model, Usage(), start, error=str(e))
+        except (openai.AuthenticationError, openai.PermissionDeniedError, openai.NotFoundError) as e:
+            # Wrong key, endpoint or deployment name: retrying cannot help.
+            self._record(purpose, model, Usage(), start, error=_describe(e))
+            log.error("AI configuration error: check AZURE_OPENAI_* settings and deployment names",
+                      extra={"purpose": purpose, "model": model, "status": getattr(e, "status_code", None)})
+            raise AIServiceError("The AI service is not configured correctly. Please contact the administrator.",
+                                 status=502, retryable=False) from e
+        except openai.BadRequestError as e:
+            # e.g. content filter or context length: the same input fails again.
+            self._record(purpose, model, Usage(), start, error=_describe(e))
+            raise AIServiceError("The AI service rejected this request (for example by a content filter).",
+                                 status=502, retryable=False) from e
+        except openai.OpenAIError as e:  # timeouts, connection errors, 5xx after SDK retries
+            self._record(purpose, model, Usage(), start, error=_describe(e))
             raise AIServiceError("The AI service failed to respond. Please try again.", status=502) from e
         self._record(purpose, model, usage, start)
         return result, usage

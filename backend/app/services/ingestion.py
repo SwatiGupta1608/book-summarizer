@@ -21,7 +21,7 @@ from ..config import get_settings
 from ..db import SessionLocal
 from ..models import Book, Chunk, IngestionJob
 from . import storage
-from .ai import AI
+from .ai import AI, AIServiceError
 from .documents import UnreadableDocument, chunk_pages, extract_document
 from .summarize import summarize_book
 
@@ -131,7 +131,17 @@ def run_job(job: ClaimedJob) -> None:
         (log.error if type(e).__name__ == "ConverterMissing" else log.warning)(
             "job failed permanently", extra={"reason": msg})
         _fail(job, msg, repr(e))
-    except Exception as e:  # AI outage, summary length miss, DB hiccup...
+    except AIServiceError as e:
+        if not e.retryable:  # bad key/deployment, rejected request: retrying cannot help
+            log.error("job failed: AI service error that retrying cannot fix", extra={"reason": str(e)})
+            _fail(job, str(e), repr(e.__cause__ or e))
+        elif job.attempts < job.max_attempts:
+            log.warning("job failed (AI service), will retry", exc_info=True, extra={"attempt": job.attempts})
+            _retry_later(job, repr(e.__cause__ or e))
+        else:
+            log.error("job failed after final attempt (AI service)", exc_info=True)
+            _fail(job, "The AI service was unavailable. Please try uploading the book again later.", repr(e.__cause__ or e))
+    except Exception as e:  # summary length miss, DB hiccup...
         if job.attempts < job.max_attempts:
             log.warning("job failed, will retry", exc_info=True, extra={"attempt": job.attempts})
             _retry_later(job, repr(e))
