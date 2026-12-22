@@ -37,20 +37,27 @@ def retrieve(db: Session, book_id: uuid.UUID, query_vec: list[float], k: int = T
     return list(db.scalars(stmt))
 
 
-def _page_label(c: Chunk) -> str:
-    return f"page {c.page_start}" if c.page_start == c.page_end else f"pages {c.page_start}-{c.page_end}"
+def _page_label(c: Chunk, converted: bool) -> str:
+    prefix = "converted " if converted else ""
+    return f"{prefix}page {c.page_start}" if c.page_start == c.page_end else f"{prefix}pages {c.page_start}-{c.page_end}"
 
 
-def answer_question(db: Session, book_id: uuid.UUID, title: str, question: str) -> str:
+def answer_question(db: Session, book_id: uuid.UUID, title: str, question: str, converted_pages: bool = False) -> str:
+    """`converted_pages`: the book was a .doc converted to PDF, so page numbers are
+    those of the converted PDF and are cited as [converted p. N]."""
     ai = AI(book_id=book_id)
     [qvec] = ai.embed([question], purpose="embed_query")
     chunks = retrieve(db, book_id, qvec)
     if not chunks:
         return INSUFFICIENT
 
-    excerpts = "\n\n".join(f"Excerpt {i} ({_page_label(c)}):\n{c.text}" for i, c in enumerate(chunks, start=1))
+    excerpts = "\n\n".join(f"Excerpt {i} ({_page_label(c, converted_pages)}):\n{c.text}" for i, c in enumerate(chunks, start=1))
     user = f'Book: "{title}"\n\nExcerpts:\n<<<\n{excerpts}\n>>>\n\nQuestion: {question}'
+    system = SYSTEM
+    if converted_pages:
+        system += (" This book was converted from a Word document, so its page numbers are those of the "
+                   "converted PDF: cite them as [converted p. N] instead of [p. N].")
     return ai.chat(
-        [{"role": "system", "content": SYSTEM}, {"role": "user", "content": user}],
+        [{"role": "system", "content": system}, {"role": "user", "content": user}],
         purpose="answer", temperature=0.1, max_tokens=600,
     )

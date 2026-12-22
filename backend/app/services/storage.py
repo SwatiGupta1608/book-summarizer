@@ -10,15 +10,20 @@ from typing import BinaryIO
 
 from ..config import get_settings
 
-PDF_MAGIC = b"%PDF-"
+# First bytes ("signature") each supported format must start with.
+SIGNATURES = {
+    ".pdf": b"%PDF-",
+    ".doc": bytes.fromhex("D0CF11E0A1B11AE1"),  # OLE2 container used by Word 97-2003
+}
+ZIP_MAGIC = b"PK\x03\x04"  # .docx/.xlsx etc. are ZIP files
 
 
 class TooLarge(Exception):
     pass
 
 
-class NotAPdf(Exception):
-    pass
+class BadSignature(Exception):
+    """The content doesn't match the extension. The message is user-facing."""
 
 
 def upload_dir() -> Path:
@@ -27,12 +32,18 @@ def upload_dir() -> Path:
     return d
 
 
-def save_pdf(src: BinaryIO, name: str) -> Path:
-    """Copy an upload to UPLOAD_DIR/name, enforcing the size limit and PDF signature."""
+def save_upload(src: BinaryIO, name: str) -> Path:
+    """Copy an upload to UPLOAD_DIR/name (name ends in .pdf or .doc), enforcing
+    the size limit and checking the file signature matches the extension."""
     limit = get_settings().max_upload_mb * 1024 * 1024
-    if not src.read(len(PDF_MAGIC)).startswith(PDF_MAGIC):
-        raise NotAPdf()
+    suffix = Path(name).suffix.lower()
+    magic = SIGNATURES[suffix]
+    head = src.read(len(magic))
     src.seek(0)
+    if not head.startswith(magic):
+        if suffix == ".doc" and head.startswith(ZIP_MAGIC):
+            raise BadSignature("This looks like a .docx file renamed to .doc. Please save it as PDF or Word 97-2003 (.doc).")
+        raise BadSignature("This file is not a valid PDF." if suffix == ".pdf" else "This file is not a valid Word 97-2003 (.doc) document.")
 
     dest = upload_dir() / name
     written = 0

@@ -77,42 +77,67 @@ class AzureProvider:
 
 
 class FakeProvider:
-    """Offline stand-in. Embeddings = hashed bag of words (so retrieval is
-    lexical but real); chat = deterministic text built from the prompt."""
+    """Offline stand-in (NOT a model).
+
+    embed: hashed bag of content words (stopwords dropped, repeats damped), so
+           retrieval is lexical but real - rare names in a question find the
+           passage that contains them.
+    chat:  deterministic text built from the prompt; answers quote the excerpt
+           sentence that shares the most words with the question and cite that
+           excerpt's page label.
+    """
 
     chat_model = "fake-chat"
     embed_model = "fake-embedding"
     _word = re.compile(r"[a-z0-9]+")
+    _stop = frozenset(
+        "the a an and or of to in on at by for with from as is was were be been are it its this that these "
+        "those what who whom which when where why how did does do had has have not but than then there their "
+        "they them he she his her him you your we our us i my me so if into about over under after before".split()
+    )
+
+    def _terms(self, text: str) -> list[str]:
+        return [w for w in self._word.findall(text.lower()) if w not in self._stop and len(w) > 2]
 
     def embed(self, texts: list[str]) -> tuple[list[list[float]], Usage]:
         dim = get_settings().embedding_dim
         out = []
         for t in texts:
+            counts: dict[int, int] = {}
+            for w in self._terms(t):
+                h = int(hashlib.md5(w.encode()).hexdigest(), 16) % dim
+                counts[h] = counts.get(h, 0) + 1
             v = [0.0] * dim
-            for w in self._word.findall(t.lower()):
-                v[int(hashlib.md5(w.encode()).hexdigest(), 16) % dim] += 1.0
+            for h, c in counts.items():
+                v[h] = 1.0 + math.log(c)  # damp repeated words
             norm = math.sqrt(sum(x * x for x in v)) or 1.0
-            out.append([x / norm for x in v] if any(v) else [1.0] + [0.0] * (dim - 1))
+            out.append([x / norm for x in v] if counts else [1.0] + [0.0] * (dim - 1))
         return out, Usage(prompt_tokens=sum(len(t.split()) for t in texts))
+
+    def _answer(self, prompt: str, source: str) -> str:
+        keywords = set(self._terms(prompt.rsplit("Question:", 1)[-1]))
+        best = (0, "", "")
+        # Each excerpt starts with a header like "Excerpt 2 (converted pages 3-4):"
+        for m in re.finditer(r"Excerpt \d+ \(((?:converted )?)pages? ([\d-]+)\):\n(.*?)(?=\n\nExcerpt \d+ \(|\Z)", source, re.S):
+            for sentence in re.split(r"(?<=[.!?])\s+", m.group(3)):
+                score = len(keywords & set(self._terms(sentence)))
+                if score > best[0]:
+                    best = (score, sentence.strip(), f"{m.group(1)}p. {m.group(2)}")
+        if best[0] < 2:  # fewer than two question words in any sentence: treat as absent
+            return "[Offline fake answer] The book doesn't provide enough information to answer that."
+        return f'[Offline fake answer] The most relevant passage says: "{best[1]}" [{best[2]}]'
 
     def chat(self, messages: list[dict], purpose: str, temperature: float, max_tokens: int) -> tuple[str, Usage]:
         prompt = messages[-1]["content"]
         source = prompt.split("<<<", 1)[-1].split(">>>", 1)[0]  # text between the markers
         words = source.split()
-        if purpose == "section_summary":
+        if purpose in ("section_summary", "stage_summary"):
             text = " ".join(words[:120])
         elif purpose in ("book_summary", "book_summary_fix"):
             words = (["[Offline", "fake", "summary]"] + words) or ["word"]
             text = " ".join((words * (100 // len(words) + 1))[:100])
         elif purpose == "answer":
-            question = prompt.rsplit("Question:", 1)[-1].lower()
-            keywords = [w for w in self._word.findall(question) if len(w) > 3]
-            m = re.search(r"\(pages? (\d+)", source)
-            if not m or not any(k in source.lower() for k in keywords):
-                text = "[Offline fake answer] The book doesn't provide enough information to answer that."
-            else:
-                excerpt = " ".join(source[m.end():].split()[1:30])
-                text = f"[Offline fake answer] The most relevant passage says: \"{excerpt}…\" [p. {m.group(1)}]"
+            text = self._answer(prompt, source)
         else:
             text = " ".join(words[:50])
         return text, Usage(prompt_tokens=len(prompt.split()), completion_tokens=len(text.split()))

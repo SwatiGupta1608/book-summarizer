@@ -13,12 +13,13 @@ import { Alert, BookCover, Icon, icons, StatusBadge, timeAgo } from "../../compo
 
 const SUGGESTIONS = ["Who is the main character?", "What are the central themes?", "How does the story end?"];
 
-// Render "[p. 42]" citations inside an answer as small chips.
+// Render "[p. 42]" and "[converted p. 42]" (page of a .doc's PDF conversion) as small chips.
+const CITATION = /(\[(?:converted )?p\.\s?\d+(?:\s?[-–]\s?\d+)?\])/g;
 function AnswerText({ text }: { text: string }) {
   return (
     <>
-      {text.split(/(\[p\.\s?\d+\])/g).map((part, i) =>
-        /^\[p\.\s?\d+\]$/.test(part) ? (
+      {text.split(CITATION).map((part, i) =>
+        i % 2 === 1 ? ( // split() with a capture group puts the matches at odd indexes
           <span key={i} className="mx-0.5 inline-block rounded bg-amber-100 px-1.5 py-px text-xs font-medium text-amber-800">
             {part.slice(1, -1)}
           </span>

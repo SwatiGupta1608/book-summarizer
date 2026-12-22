@@ -87,7 +87,7 @@ export async function mockFetch(path: string, init: RequestInit): Promise<Respon
 
   if (path === "/books" && method === "POST") {
     const file = (init.body as FormData).get("file") as File;
-    if (!/\.pdf$/i.test(file.name)) return err(415, "Only PDF files are supported");
+    if (!/\.(pdf|doc)$/i.test(file.name)) return err(415, "Only PDF and Word 97-2003 (.doc) files are supported");
     if (file.size > 50 * 1024 * 1024) return err(413, "File larger than 50 MB");
     const book: MockBook = {
       id: crypto.randomUUID(),

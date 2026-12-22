@@ -38,8 +38,9 @@ def test_gives_up_after_bounded_attempts():
     assert len(ai.purposes) == 1 + summarize.MAX_FIX_ATTEMPTS
 
 
-def test_sections_are_capped_for_long_books():
+def test_section_size_is_capped_for_long_books():
+    # Day 2: section SIZE is bounded by the input budget; long books get more sections.
     pages = [words(500)] * 600  # 300k words
     sections = build_sections(pages)
-    assert len(sections) <= summarize.MAX_SECTIONS + 1
+    assert max(len(s[2].split()) for s in sections) <= summarize.max_payload_words()
     assert sections[0][0] == 1 and sections[-1][1] == 600

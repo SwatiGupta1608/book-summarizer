@@ -41,6 +41,15 @@ class Settings(BaseSettings):
     azure_openai_embedding_deployment: str = ""
     embedding_dim: int = 1536  # must match vector(1536) in migrations/001_init.sql
 
+    # --- summarization ---
+    # Upper bound on the estimated prompt size of ANY summarization call. Sections
+    # and reduce stages are sized to stay under it, however long the book is.
+    summary_max_input_tokens: int = Field(default=12000, ge=2000)
+
+    # --- legacy Word .doc conversion (LibreOffice, run by the worker) ---
+    soffice_path: str = ""          # empty = auto-detect (PATH, then the macOS app bundle)
+    doc_convert_timeout_seconds: int = 180
+
     # --- worker ---
     worker_poll_seconds: float = 2.0
     job_stale_minutes: int = 15  # a "running" job older than this is assumed dead and retried

@@ -6,7 +6,7 @@ import { login, signup } from "@/lib/api";
 import { Alert, Icon, icons, Spinner } from "../components/ui";
 
 const FEATURES = [
-  "Upload entire books as PDF, even 500+ pages",
+  "Upload entire books as PDF or .doc, even 500+ pages",
   "Get a crisp 100-word summary in minutes",
   "Ask anything, with answers that cite pages",
 ];

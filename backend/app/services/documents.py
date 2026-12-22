@@ -1,4 +1,8 @@
-"""PDF -> per-page text -> overlapping chunks that remember their page numbers."""
+"""Document -> per-page text -> overlapping chunks that remember their page numbers.
+
+Supported uploads: PDF (read directly) and legacy Word 97-2003 .doc (converted
+to PDF by LibreOffice first, see doc_convert.py; its pages are "converted pages").
+"""
 
 import re
 from dataclasses import dataclass
@@ -34,8 +38,9 @@ def _clean(text: str) -> str:
     return re.sub(r"\s+", " ", text).strip()
 
 
-def extract_pages(path: Path) -> list[str]:
-    """Return the text of each page (index 0 = page 1)."""
+def extract_pages(path: Path, source: str = "pdf") -> list[str]:
+    """Return the text of each page of a PDF (index 0 = page 1).
+    `source` only changes the wording of errors ("pdf" or "doc")."""
     try:
         reader = PdfReader(path)
         if reader.is_encrypted and not reader.decrypt(""):
@@ -54,11 +59,27 @@ def extract_pages(path: Path) -> list[str]:
     if not pages:
         raise UnreadableDocument("This PDF has no pages.")
     if sum(word_count(p) for p in pages) < MIN_BOOK_WORDS:
+        if source == "doc":
+            raise UnreadableDocument(
+                "No readable text was found in this Word document. It may contain only images."
+            )
         raise UnreadableDocument(
             "No readable text was found. This looks like a scanned or image-only PDF; "
             "only PDFs with selectable text are supported right now."
         )
     return pages
+
+
+def extract_document(path: Path) -> tuple[list[str], bool]:
+    """Return (pages, converted). `converted` is True when page numbers come from
+    a LibreOffice conversion (legacy .doc) rather than the uploaded file itself."""
+    if path.suffix.lower() == ".doc":
+        from .doc_convert import check_word_container, converted_pdf  # worker-only dependency
+
+        check_word_container(path)  # corrupt / not Word / encrypted -> clear error, no conversion
+        with converted_pdf(path) as pdf:
+            return extract_pages(pdf, source="doc"), True
+    return extract_pages(path), False
 
 
 def chunk_pages(pages: list[str], size: int = CHUNK_WORDS, overlap: int = CHUNK_OVERLAP) -> list[ChunkData]:

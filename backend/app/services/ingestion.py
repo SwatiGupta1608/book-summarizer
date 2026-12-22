@@ -5,6 +5,7 @@ Guarantees:
   summary and status='ready' are saved in ONE transaction, so readers never see
   a half-processed book, and a retried job replaces (never duplicates) chunks.
 - If the book is deleted mid-way, the job notices and stops without error.
+- A failed RE-processing run never downgrades a book that is already 'ready'.
 - Bad files fail immediately with a helpful message; transient errors (AI
   outages, summary length misses) are retried with backoff, up to max_attempts.
 """
@@ -21,7 +22,7 @@ from ..db import SessionLocal
 from ..models import Book, Chunk, IngestionJob
 from . import storage
 from .ai import AI
-from .documents import UnreadableDocument, chunk_pages, extract_pages
+from .documents import UnreadableDocument, chunk_pages, extract_document
 from .summarize import summarize_book
 
 log = logging.getLogger("ingestion")
@@ -72,7 +73,10 @@ def _book_or_raise(book_id: uuid.UUID) -> Book:
 
 def _fail(job: ClaimedJob, user_message: str, internal: str) -> None:
     with SessionLocal.begin() as db:
-        db.execute(update(Book).where(Book.id == job.book_id)
+        # Only a book that is still 'processing' becomes 'failed'. If a re-processing
+        # run of an already-ready book fails, its previous summary and chunks are
+        # intact (nothing was committed), so the book stays usable.
+        db.execute(update(Book).where(Book.id == job.book_id, Book.status == "processing")
                    .values(status="failed", error=user_message, updated_at=datetime.now(timezone.utc)))
         db.execute(update(IngestionJob).where(IngestionJob.id == job.id)
                    .values(status="failed", last_error=internal[:2000], updated_at=datetime.now(timezone.utc)))
@@ -94,9 +98,9 @@ def run_job(job: ClaimedJob) -> None:
         return
     try:
         book = _book_or_raise(job.book_id)
-        pages = extract_pages(storage.path_for(book.file_path))
+        pages, converted = extract_document(storage.path_for(book.file_path))
         chunks = chunk_pages(pages)
-        log.info("extracted", extra={"pages": len(pages), "chunks": len(chunks)})
+        log.info("extracted", extra={"pages": len(pages), "chunks": len(chunks), "converted_from_doc": converted})
 
         ai = AI(book_id=book.id)
         _book_or_raise(job.book_id)  # cheap check before spending on embeddings
@@ -123,7 +127,9 @@ def run_job(job: ClaimedJob) -> None:
         log.info("book was deleted during processing; job dropped")
     except (UnreadableDocument, FileNotFoundError) as e:
         msg = str(e) if isinstance(e, UnreadableDocument) else "The uploaded file is missing. Please upload it again."
-        log.warning("job failed permanently", extra={"reason": msg})
+        # A missing converter is an operator problem: shout in the logs, not just warn.
+        (log.error if type(e).__name__ == "ConverterMissing" else log.warning)(
+            "job failed permanently", extra={"reason": msg})
         _fail(job, msg, repr(e))
     except Exception as e:  # AI outage, summary length miss, DB hiccup...
         if job.attempts < job.max_attempts:

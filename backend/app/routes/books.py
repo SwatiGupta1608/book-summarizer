@@ -14,9 +14,12 @@ from ..models import Book, IngestionJob, Message, User
 from ..schemas import AskIn, BookOut, MessageOut
 from ..security import current_user
 from ..services import storage
+from ..services.doc_convert import check_word_container
+from ..services.documents import UnreadableDocument
 from ..services.qa import answer_question
 
 log = logging.getLogger("books")
+SUPPORTED_SUFFIXES = {".pdf", ".doc"}  # legacy Word 97-2003 .doc; .docx is not supported yet
 router = APIRouter(prefix="/books", tags=["books"])
 
 
@@ -44,17 +47,31 @@ def upload_book(
     if int(request.headers.get("content-length") or 0) > max_bytes + 1024 * 1024:
         raise HTTPException(status.HTTP_413_CONTENT_TOO_LARGE, f"File larger than {get_settings().max_upload_mb} MB")
     filename = Path(file.filename or "").name
-    if not filename.lower().endswith(".pdf"):
-        raise HTTPException(status.HTTP_415_UNSUPPORTED_MEDIA_TYPE, "Only PDF files are supported")
+    suffix = Path(filename).suffix.lower()
+    if suffix == ".docx":
+        raise HTTPException(status.HTTP_415_UNSUPPORTED_MEDIA_TYPE,
+                            ".docx isn't supported yet. Please save it as PDF or Word 97-2003 (.doc).")
+    if suffix not in SUPPORTED_SUFFIXES:
+        raise HTTPException(status.HTTP_415_UNSUPPORTED_MEDIA_TYPE,
+                            "Only PDF and Word 97-2003 (.doc) files are supported")
 
     book_id = uuid.uuid4()
-    stored_name = f"{book_id}.pdf"
+    stored_name = f"{book_id}{suffix}"
     try:
-        storage.save_pdf(file.file, stored_name)
-    except storage.NotAPdf:
-        raise HTTPException(status.HTTP_415_UNSUPPORTED_MEDIA_TYPE, "This file is not a valid PDF")
+        saved = storage.save_upload(file.file, stored_name)
+    except storage.BadSignature as e:
+        raise HTTPException(status.HTTP_415_UNSUPPORTED_MEDIA_TYPE, str(e))
     except storage.TooLarge:
         raise HTTPException(status.HTTP_413_CONTENT_TOO_LARGE, f"File larger than {get_settings().max_upload_mb} MB")
+    if suffix == ".doc":
+        # Cheap container check (no LibreOffice): reject e.g. a spreadsheet renamed to .doc now.
+        # Encryption and conversion problems are reported later by the worker as a failed book.
+        try:
+            check_word_container(saved)
+        except UnreadableDocument as e:
+            if "password" not in str(e):
+                storage.delete(stored_name)
+                raise HTTPException(status.HTTP_415_UNSUPPORTED_MEDIA_TYPE, str(e))
 
     book = Book(id=book_id, user_id=user.id, title=Path(filename).stem or "Untitled",
                 filename=filename, file_path=stored_name, status="processing")
@@ -116,7 +133,8 @@ def ask(book_id: str, body: AskIn, db: Session = Depends(get_db), user: User = D
     if book.status == "failed":
         raise HTTPException(status.HTTP_409_CONFLICT, "This book failed to process, so it can't be queried.")
 
-    answer = answer_question(db, book.id, book.title, body.question)
+    converted = book.file_path.lower().endswith(".doc")  # page numbers come from a PDF conversion
+    answer = answer_question(db, book.id, book.title, body.question, converted_pages=converted)
     msg = Message(book_id=book.id, user_id=user.id, session_id=body.session_id, question=body.question, answer=answer)
     db.add(msg)
     db.commit()

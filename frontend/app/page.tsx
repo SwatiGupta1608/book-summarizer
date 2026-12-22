@@ -9,7 +9,7 @@ import { deleteBook, getToken, listBooks, logError, uploadBook } from "@/lib/api
 import type { Book } from "@/lib/types";
 import { Alert, BookCover, Icon, icons, Spinner, StatusBadge, timeAgo } from "./components/ui";
 
-const ALLOWED = /\.pdf$/i; // Day 1: text-based PDFs only (DOCX comes later)
+const ALLOWED = /\.(pdf|doc)$/i; // PDF and legacy Word 97-2003 .doc (not .docx)
 const MAX_BYTES = 50 * 1024 * 1024;
 
 function BookCard({ book, onDelete }: { book: Book; onDelete: (b: Book) => void }) {
@@ -99,7 +99,9 @@ export default function LibraryPage() {
   async function handleFile(file: File) {
     setError("");
     // Quick checks in the browser; the backend checks again (415 / 413).
-    if (!ALLOWED.test(file.name)) return setError("Only PDF files are supported right now.");
+    if (/\.docx$/i.test(file.name))
+      return setError(".docx isn't supported yet. Please save it as PDF or Word 97-2003 (.doc).");
+    if (!ALLOWED.test(file.name)) return setError("Only PDF and Word 97-2003 (.doc) files are supported.");
     if (file.size > MAX_BYTES) return setError("File is larger than 50 MB.");
 
     setUploading(true);
@@ -161,7 +163,7 @@ export default function LibraryPage() {
           dragging ? "border-amber-500 bg-amber-50" : "border-stone-300 bg-white hover:border-stone-400 hover:bg-stone-50"
         } ${uploading ? "pointer-events-none opacity-70" : ""}`}
       >
-        <input type="file" accept=".pdf,application/pdf" onChange={onPick} disabled={uploading} className="hidden" />
+        <input type="file" accept=".pdf,.doc,application/pdf,application/msword" onChange={onPick} disabled={uploading} className="hidden" />
         <span className="grid h-12 w-12 place-items-center rounded-full bg-stone-900 text-amber-300">
           {uploading ? <Spinner className="h-5 w-5" /> : <Icon d={icons.upload} className="h-6 w-6" />}
         </span>
@@ -171,7 +173,7 @@ export default function LibraryPage() {
               <>Drop a book here, or <span className="text-amber-700 underline underline-offset-2">browse</span></>
             )}
           </p>
-          <p className="mt-1 text-sm text-stone-500">PDF with selectable text · up to 50 MB</p>
+          <p className="mt-1 text-sm text-stone-500">PDF or Word 97–2003 (.doc) with selectable text · up to 50 MB</p>
         </div>
       </label>
 

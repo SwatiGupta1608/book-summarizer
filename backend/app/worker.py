@@ -15,6 +15,7 @@ import time
 
 from .config import get_settings
 from .logging_setup import job_id_var, setup_logging
+from .services.doc_convert import find_soffice
 from .services.ingestion import claim_next_job, run_job
 
 log = logging.getLogger("worker")
@@ -32,7 +33,11 @@ def main(once: bool = False) -> None:
     setup_logging(s.log_level)
     signal.signal(signal.SIGTERM, _request_stop)
     signal.signal(signal.SIGINT, _request_stop)
-    log.info("worker started", extra={"ai_provider": s.ai_provider, "upload_dir": str(s.upload_dir)})
+    soffice = find_soffice()
+    log.info("worker started", extra={"ai_provider": s.ai_provider, "upload_dir": str(s.upload_dir),
+                                      "doc_converter": soffice or "MISSING"})
+    if not soffice:
+        log.error("LibreOffice (soffice) not found: .doc uploads will fail until it is installed")
 
     while not _stop:
         try:
