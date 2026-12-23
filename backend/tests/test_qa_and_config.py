@@ -113,6 +113,23 @@ def test_truncated_keeps_complete_sentences_and_their_citations():
     assert shorten_truncated(done) == done + "\n\n" + SHORTENED
 
 
+def test_truncated_title_abbreviation_is_not_a_sentence_end():
+    from app.services.qa import SHORTENED, shorten_truncated
+    assert shorten_truncated("The book follows Dr. Eleanor who is") == SHORTENED
+
+
+def test_truncated_ellipsis_is_not_a_sentence_end():
+    from app.services.qa import SHORTENED, shorten_truncated
+    assert shorten_truncated("The answer is ... because the") == SHORTENED
+    assert shorten_truncated("The answer is \u2026 because the") == SHORTENED
+
+
+def test_truncated_keeps_cited_sentence_before_a_clipped_fragment_with_an_abbreviation():
+    from app.services.qa import SHORTENED, shorten_truncated
+    out = shorten_truncated("The treaty was signed. [p. 4] Dr. Eleanor later")
+    assert out == "The treaty was signed. [p. 4]\n\n" + SHORTENED
+
+
 def test_answers_that_did_not_hit_the_limit_are_not_shortened(monkeypatch):
     import uuid
 

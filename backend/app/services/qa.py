@@ -113,9 +113,13 @@ def split_grouped_citations(text: str) -> str:
     return _GROUPED.sub(split, text)
 
 
-# End of a complete sentence: . ! or ? (not the period of a "p." / "pp." page label), optional
-# closing quotes or brackets, then any citations that belong to it, then a space or the end.
-_SENTENCE_END = re.compile(r"(?<!\bp)(?<!\bpp)[.!?][\"')]*(?:[ \t]*\[[^\]\n]*\])*(?=\s|$)", re.IGNORECASE)
+# End of a complete sentence: . ! or ?, optional closing quotes or brackets, then any citations
+# that belong to it, then a space or the end. Not a sentence end: the period of a "p." / "pp."
+# page label or of a title such as "Dr.", and any period of an ellipsis ("..."; "…" is not in
+# the set at all).
+_NOT_AN_END = "".join(f"(?<!\\b{a})" for a in ("p", "pp", "dr", "mr", "mrs", "ms", "prof", "st", "jr", "sr", "vs"))
+_SENTENCE_END = re.compile(_NOT_AN_END + r"(?<!\.)(?:[!?]|\.(?!\.))[\"')]*(?:[ \t]*\[[^\]\n]*\])*(?=\s|$)",
+                           re.IGNORECASE)
 _LIST_ITEM = re.compile(r"^\s*(?:[-*•]|\d+[.)])\s+")
 
 
