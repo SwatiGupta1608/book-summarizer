@@ -25,7 +25,7 @@ This file records how to reproduce the checks and what each day's run showed.
 | Real summary, exactly 100 words, grounded answers | – | ✅ verified | ⏳ pending |
 | Tokens and latency in `llm_calls` | word counts only | ✅ real token counts | ⏳ pending |
 | Self-hosted Docker Compose deployment (Apple Silicon, `localhost:8080`) | ✅ isolated fake-provider stack: 25/25 e2e | ✅ existing data adopted; 3 real calls through Nginx | ⏳ pending |
-| Public deployment (Cloudflare Quick Tunnel, temporary) | – | ⚠️ Phase 4: configured and hardened; **public URL not reachable** (Cloudflare never published the Quick Tunnel hostnames). Evaluator flow verified on `localhost:8080` only | ⏳ pending |
+| Public demo (temporary, Microsoft Dev Tunnels → self-hosted stack) | – | ✅ Phase 4 recovery: public HTTPS URL verified from this Mac (API checks + browser 19/19, 0 AI calls); independent external network ⏳ pending (phone test). Cloudflare Quick Tunnel failed | ⏳ pending |
 
 **The assignment requires Azure AI or AWS Bedrock.** Groq is a temporary real-LLM alternative that proves the pipeline with a real model. It does **not** satisfy the "Azure AI/AWS Bedrock" or "any Azure service" requirement.
 
@@ -90,7 +90,35 @@ To complete Azure verification:
 
 ## Phase 4 (2026-12-23): public demo and submission readiness
 
-**Outcome in one line.** Everything for a public demo is in place and verified locally: tunnel service, trusted real-IP handling, HSTS, `no-store`, closed sign-up, evaluator account, backups and docs. But **no public URL could be verified**: Cloudflare never published a DNS record for any of the three Quick Tunnel hostnames requested. **No result below comes from an external network.** Real Groq calls in Phase 4: **0** (the last call is from Phase 3, 14:40 UTC; `ai_quota` unchanged at 35 requests / 86,321 tokens for the day).
+**Outcome.** The Cloudflare attempt below failed; the recovery with Microsoft Dev Tunnels (next section) produced a working, verified public URL. Original outcome: everything for a public demo is in place and verified locally: tunnel service, trusted real-IP handling, HSTS, `no-store`, closed sign-up, evaluator account, backups and docs. But **no public URL could be verified**: Cloudflare never published a DNS record for any of the three Quick Tunnel hostnames requested. **No result below comes from an external network.** Real Groq calls in Phase 4: **0** (the last call is from Phase 3, 14:40 UTC; `ai_quota` unchanged at 35 requests / 86,321 tokens for the day).
+
+### Recovery: public URL via Microsoft Dev Tunnels ✅ (verified from this Mac)
+- **Provider:** Microsoft Dev Tunnels, a third-party networking service (preview, free, GitHub login). `devtunnel` CLI 1.0.2214 (Homebrew cask), running on the Mac and forwarding to `127.0.0.1:8080`. The application is unchanged and self-hosted.
+- **Tunnel:** a named, persistent tunnel in region `inc1` with a 30-day expiry, port 8080 over HTTP, anonymous *connect* only on that port. **Hostname unchanged across a host restart** (verified); while stopped, the URL returns 404.
+- **DNS** resolves. **TLS:** `CN=devtunnels.ms`, issued by Microsoft TLS G2 RSA CA OCSP 02, valid to 2027-03-08. HTTP/2.
+- **API checks through the public URL:**
+
+  | Check | Result |
+  |---|---|
+  | `/api/health` | 200 `{"status":"ok","database":"ok"}` |
+  | Sign-up | 403 (closed) |
+  | Wrong password | 401 |
+  | Demo login | 200 |
+  | Library | *The Varnholt Chronicle* |
+  | Summary | 100 words, `openai/gpt-oss-20b` |
+  | History | 10 messages in 4 sessions, 7 with page citations |
+  | No token / bad token | 401 / 401 |
+  | Another account's book, random id | 404 / 404 |
+  | `.png` upload | 415 |
+  | `Cache-Control` on `/api` | includes `no-store` |
+  | CSP and `X-Frame-Options` on pages | present |
+  | CORS preflight from a foreign origin | 400 (refused) |
+
+- **Forwarded headers:** spoofed `CF-Connecting-IP`, `X-Forwarded-For` and `X-Real-IP` sent through the tunnel were ignored. Nginx logged the Docker gateway as the client. No visitor-IP attribution on this path, so the conservative shared per-IP limits apply (see DEPLOYMENT.md).
+- **Browser:** `deploy/check-demo.py <public-url>`, real Chrome headless, desktop and mobile: **19/19**. The script passes Microsoft's one-time anti-phishing page with "Continue", then checks login, library, the 100-word summary, history with citations, closed sign-up, no horizontal overflow, logout and protected routes. After that page, every app request went to the tunnel origin (no localhost, no internal hosts). The interstitial itself loads Google Fonts; the app bundle has no external references.
+- **Traffic-inspection page** (`…-8080-inspect…`): anonymous request → 302 to GitHub sign-in (owner only).
+- **Real Groq calls:** 0.
+- **Not yet verified:** access from an independent network (the requested phone test on mobile data). Every check above ran from this Mac over the internet through Microsoft's relay.
 
 ### Step 1: existing deployment re-checked (read-only)
 - Git: `main` one commit ahead of `origin/main` (`0bf0ea5`, Phase 3, not pushed); clean tree.
@@ -149,8 +177,8 @@ To complete Azure verification:
 - A full restore into a scratch project was **not** repeated in Phase 4. It was verified in Phase 3 with matching row counts.
 
 ### Not verified in Phase 4
-- Any request through a public URL: HTTPS, the trusted real-IP path, HSTS on HTTPS, Cloudflare's own headers, behaviour from an outside network or phone.
-- An upload through the public URL.
+- The Cloudflare path end to end (trusted real IP, HSTS on HTTPS). The Dev Tunnels path is verified except from an independent network.
+- A successful upload through the public URL (only the 415 rejection was tested, to save Groq quota).
 - Azure OpenAI and AWS Bedrock (no credentials).
 - linux/amd64 images (arm64 only).
 - Real containerized ingestion with Groq. The 520-page book was summarized by the native worker in Phase 2; the containerized worker has processed real-model embeddings but not a real Groq summary.
@@ -173,12 +201,12 @@ To complete Azure verification:
 | Login (bonus) | ✅ | JWT; bcrypt; ownership checks (404 across accounts) |
 | Observability | ✅ | Request ids end to end, JSON logs, `llm_calls` (tokens, latency), frontend error reports |
 | Correct HTTP codes | ✅ | 201/202/204/401/403/404/409/413/415/422/429/502/503, documented in API.md |
-| Live link | ⚠️ **not available** | Tunnel configured, but Cloudflare did not publish the Quick Tunnel hostname. Even when it works, the link is temporary and depends on this Mac, its internet connection and the tunnel |
+| Live link | ⚠️ **temporary** | Public HTTPS URL through Microsoft Dev Tunnels (third-party networking, preview, no SLA) to the self-hosted stack on this Mac. Verified from this Mac; independent-network check pending. Available only while the Mac, its internet connection and `devtunnel host` are up |
 | GitHub repo | ⚠️ | Private repo; Phase 3 and 4 commits are **local, not pushed** |
 | Architecture doc, endpoint docs | ✅ | `docs/ARCHITECTURE.md`, `docs/API.md`, `/api/docs` |
 | Platform coverage | ⚠️ | linux/arm64 images verified; amd64 untested |
 
-**This project is not fully compliant:** the Azure AI/Bedrock and Azure-service requirements are outstanding, and the live link is unverified.
+**This project is not fully compliant:** the Azure AI/Bedrock and Azure-service requirements are outstanding (Dev Tunnels runs on Microsoft's Azure-hosted relay, but we do not claim it counts as the required Azure service without the evaluator's confirmation), and the live link is temporary.
 
 ## Phase 3 (2026-12-23): containerized self-hosted deployment
 

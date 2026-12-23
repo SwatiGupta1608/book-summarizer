@@ -156,7 +156,49 @@ Docker Desktop VM: 8 CPUs, 5.8 GiB. Measurements are from `docker stats` on 2026
 5. For a permanent URL, replace the Quick Tunnel with a named Cloudflare Tunnel (free Cloudflare account plus a domain on Cloudflare) or with Caddy/Let's Encrypt on a VM with a public IP. Real-IP trust, HSTS and `no-store` already work for traffic arriving from the `tunnel` container; for a different proxy, change `set_real_ip_from` and the `geo` block in `deploy/nginx/default.conf` to that proxy's address only.
 6. Schedule a `pg_dump` cron job and copy the dumps off the VM.
 
-## Public demo URL (Cloudflare Quick Tunnel, temporary)
+## Public demo URL: Microsoft Dev Tunnels (temporary, the verified option)
+
+**What runs where.** The application stays entirely self-hosted on this Mac: the Docker Compose stack, unchanged. **Microsoft Dev Tunnels** is a third-party networking service only. The `devtunnel` CLI on the Mac keeps an outbound connection to Microsoft's relay and forwards `https://<id>-8080.<region>.devtunnels.ms` to `127.0.0.1:8080`, which is Nginx and nothing else. No port is opened on the Mac or the router. This is a **temporary public demonstration**, not a cloud deployment. It works only while the Mac is awake and online and both Docker Desktop and `devtunnel host` are running. Microsoft describes Dev Tunnels as a preview service "for adhoc testing and development, not for production workloads", without an SLA. Free with a GitHub, Microsoft or Entra login, and no Azure subscription is needed.
+
+**Persistent hostname.** A *named* tunnel keeps its URL across `devtunnel host` restarts (verified). It expires after the `--expiration` set at creation, at most 30 days; recreating it gives a new hostname.
+
+**One-time setup.**
+```bash
+brew install --cask devtunnel
+devtunnel user login -g -d                  # GitHub device-code login (interactive, once; token kept in the keychain)
+devtunnel create <tunnel-id> --expiration 30d
+devtunnel port create <tunnel-id> -p 8080 --protocol http
+devtunnel access create <tunnel-id> -p 8080 --anonymous   # tunnel layer open; the app's own login still applies
+# root .env (never in source): ALLOW_SIGNUP=false
+#   PUBLIC_ORIGIN=https://<id>-8080.<region>.devtunnels.ms,http://localhost:8080
+docker compose up -d api worker
+```
+Keep `http://localhost:8080` in `PUBLIC_ORIGIN`: the tunnel rewrites the browser's `Origin` header to the local address.
+
+**Start / stop for an evaluation window.**
+```bash
+nohup devtunnel host <tunnel-id> > devtunnel-host.log 2>&1 &   # prints the URL
+caffeinate -dimsu -w $!                                       # stay awake only while the tunnel runs (no settings changed)
+curl -s https://<id>-8080.<region>.devtunnels.ms/api/health
+uv run --no-project --with playwright python deploy/check-demo.py https://<id>-8080.<region>.devtunnels.ms backups/demo-credentials.txt
+
+kill <devtunnel-pid>          # URL returns 404 at once; caffeinate exits with it
+devtunnel delete <tunnel-id>  # optional, after the evaluation: removes the hostname for good
+```
+After a reboot: start Docker Desktop (the stack restarts itself), then run `devtunnel host <tunnel-id>` again. The URL stays the same.
+
+**What visitors see.** On the first browser visit, Microsoft shows a one-time anti-phishing page ("Continue" sets a cookie). It is Microsoft's page, not the app's; it loads Google Fonts, while the app itself makes only same-origin requests. API calls (`fetch`, non-HTML `Accept`) are not interrupted.
+
+**Security on this path.**
+- `devtunnel host` runs on the Mac and connects to `127.0.0.1:8080`, so its traffic reaches Nginx from the Docker gateway, like every local client. Nginx can't tell tunnel visitors apart and **does not trust any forwarded-IP header from this provider**. Microsoft does not document which forwarding headers it sets or whether it overwrites client values. The Cloudflare `CF-Connecting-IP` trust applies only to the `tunnel` container's address, so it is not reused here (verified: spoofed `CF-Connecting-IP`, `X-Forwarded-For` and `X-Real-IP` are ignored).
+- **Consequence:** per-IP rate limits are shared by all visitors and local clients together (for example 10 logins/min in total). That is conservative and fine for an evaluator; it would be too tight for real traffic. Per-account daily limits and the shared Groq budget are unaffected.
+- HSTS is not sent on this path (Nginx sees plain HTTP from a local peer). `/api` responses stay `no-store`.
+- The tunnel's traffic-inspection page (`<id>-8080-inspect…`) requires the owner's login; anonymous visitors are redirected to GitHub sign-in.
+- Anyone who knows the URL can reach the login page, which is why sign-up is closed and the URL should be shared only with the evaluator.
+
+**Is it an Azure service?** Its documentation lives under Azure developer docs (`learn.microsoft.com/azure/developer/dev-tunnels`) and says tunneling connects "to the service hosted in Azure". It is a free developer tool that needs no Azure subscription. Whether it satisfies "use at least one Azure service" is the evaluator's call; this project **does not claim** it does.
+
+## Public demo URL (Cloudflare Quick Tunnel, temporary; failed on 2026-12-23)
 
 **What it is.** A free, account-less Cloudflare Quick Tunnel. The `tunnel` container opens an *outbound* connection to Cloudflare and forwards `https://<random>.trycloudflare.com` to Nginx, the same single entry point as `127.0.0.1:8080`. No port is opened on this Mac or the router, and no individual service is exposed. **This is a temporary demo, not a permanent cloud deployment:** the URL works only while this Mac is awake, online, and running Docker Desktop and the tunnel, and **the hostname changes every time the tunnel restarts**. Cloudflare documents Quick Tunnels as having no uptime guarantee, a limit of 200 in-flight requests, and no Server-Sent Events (this app uses none).
 
@@ -223,6 +265,8 @@ Data stays in the volumes. To remove the evaluator account later, delete the use
 | 429 with no JSON body | The Nginx rate limit (too many logins, uploads or questions per minute from one IP) |
 | 503 "The AI service is busy" | The shared Groq per-minute budget; questions wait at most 20 s |
 | Book stays "Waiting for the AI service's daily quota" | Expected on the free tier; it resumes on its own. Check with `docker compose exec api python -m app.plan …` |
+| Dev Tunnels URL returns 404 | `devtunnel host` isn't running (or the Mac slept): start it again; the URL is unchanged |
+| Dev Tunnels: browser shows a "Continue" warning page | Microsoft's one-time anti-phishing page; click Continue |
 | Tunnel URL: "could not resolve host", or Cloudflare 530 / error 1033 | The Quick Tunnel's hostname was not published or the tunnel stopped. `docker compose logs tunnel`, then `docker compose --profile tunnel restart tunnel` and use the new URL. Seen on 2026-12-23: the connector registered, but Cloudflare's DNS returned NXDOMAIN for three hostnames in a row |
 | Sign-up says "Sign-up is closed on this demo" | `ALLOW_SIGNUP=false` in the root `.env` (intended for the public demo) |
 | Edited `deploy/nginx/default.conf` | `docker compose exec nginx nginx -t && docker compose exec nginx nginx -s reload` |

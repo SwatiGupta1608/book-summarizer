@@ -12,6 +12,14 @@ from playwright.sync_api import sync_playwright
 BASE, CRED = sys.argv[1].rstrip("/"), sys.argv[2]
 c = dict(l.split(": ", 1) for l in open(CRED).read().splitlines())
 results, hosts, errs = [], set(), []
+def pass_interstitial(page):
+    """Microsoft Dev Tunnels shows a one-time anti-phishing page to browsers; click Continue like a visitor."""
+    btn = page.locator("button#continue")
+    if btn.count():
+        btn.click(); page.wait_for_load_state()
+        hosts.clear()  # the interstitial itself is Microsoft's page (it loads Google Fonts); check only the app
+        check(True, "dev-tunnel anti-phishing page shown once and passed with Continue")
+
 def check(ok, label):
     results.append(bool(ok)); print(("PASS " if ok else "FAIL ") + label, flush=True)
 
@@ -22,7 +30,7 @@ with sync_playwright() as p:
         ctx = b.new_context(viewport=vp); page = ctx.new_page()
         page.on("request", lambda r: hosts.add(f"{urlparse(r.url).scheme}://{urlparse(r.url).netloc}"))
         page.on("console", lambda m: errs.append(m.text) if m.type == "error" else None)
-        page.goto(BASE + "/"); page.wait_for_url("**/login")
+        page.goto(BASE + "/"); pass_interstitial(page); page.wait_for_url("**/login")
         check(page.url.endswith("/login"), f"[{name}] logged-out / redirects to /login")
         if name == "desktop":
             page.get_by_role("button", name="Sign up").click()
