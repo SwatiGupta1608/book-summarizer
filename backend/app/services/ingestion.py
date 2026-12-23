@@ -342,6 +342,9 @@ def run_job(job: ClaimedJob) -> None:
         book = _book_or_raise(job.book_id)
         file_fp = checkpoints.file_sha256(storage.path_for(book.file_path))
         pages = _load_pages(job, book, file_fp, stats)
+        if len(pages) > s.max_book_pages:
+            raise UnreadableDocument(f"This document has {len(pages)} pages; the limit is {s.max_book_pages}. "
+                                     "Please upload a shorter document.")
         words = sum(word_count(p) for p in pages)
         strategy = s.effective_summary_strategy
         stats.update(strategy=strategy, pages=len(pages), words=words,

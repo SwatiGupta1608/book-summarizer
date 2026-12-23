@@ -1,5 +1,15 @@
 # Architecture
 
+## Deployment (Docker Compose)
+
+The production-mode stack is the root `docker-compose.yml`; the details are in [DEPLOYMENT.md](DEPLOYMENT.md).
+- **Nginx** is the only published port (`127.0.0.1:8080`). It routes `/` to the Next.js standalone server and `/api/` to FastAPI, so the browser only ever talks to one origin. The frontend is built with `NEXT_PUBLIC_API_URL=/api`, so the same image works on localhost and behind any HTTPS hostname.
+- **Networks:** Postgres sits on an `internal` network that only `migrate`, `api` and `worker` join. `migrate` runs once, before the API and worker start.
+- **Shared volumes:** `uploads` (the API writes, the worker reads), `models` (one embedding-model cache for both) and `pgdata`.
+- **Images** run as non-root under tini. Only the worker image contains LibreOffice.
+- **Request bounds:** Nginx gives `/ask` 90 s, and the API keeps a question inside that: quota wait ≤ 20 s, model timeout 30 s, one retry. That is below a tunnel's typical 100 s limit, so requests never wait indefinitely for quota.
+- **Abuse protection:** Nginx rate-limits each sensitive route per IP. The API adds per-user daily upload and question limits, and the worker enforces `MAX_BOOK_PAGES`. These sit on top of the shared AI quota limiter.
+
 ## Components
 
 ```

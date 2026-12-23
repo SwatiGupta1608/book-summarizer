@@ -1,0 +1,145 @@
+# Book Summarizer: complete self-hosted stack.
+#
+#   cp .env.example .env        # then set POSTGRES_PASSWORD, JWT_SECRET, AI settings
+#   docker compose up -d --build
+#   open http://localhost:8080
+#
+# Only Nginx publishes a port (127.0.0.1:8080 by default; NGINX_BIND / NGINX_PORT).
+# PostgreSQL, FastAPI and Next.js are reachable only inside the Compose networks.
+# See docs/DEPLOYMENT.md for backups, restore, upgrades and moving to a Linux VM.
+
+name: book-summarizer
+
+x-backend: &backend
+  # API and worker read the same .env (it holds the AI key they both need).
+  env_file:
+    - path: ${APP_ENV_FILE:-.env}   # the stack's settings (an isolated test stack can use another file)
+      required: true
+  init: true                      # tini as PID 1: forwards signals, reaps LibreOffice children
+  restart: unless-stopped
+  depends_on:
+    db:
+      condition: service_healthy
+    migrate:
+      condition: service_completed_successfully
+  volumes:
+    - uploads:/data/uploads       # shared: the API stores files, the worker reads them
+    - models:/data/models         # shared local embedding model cache (~64 MB, downloaded once)
+  logging: &logging
+    driver: json-file
+    options: { max-size: "10m", max-file: "5" }
+
+x-backend-env: &backend-env
+  DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-books}:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}@db:5432/${POSTGRES_DB:-books}
+  UPLOAD_DIR: /data/uploads
+  EMBEDDING_CACHE_DIR: /data/models
+  CORS_ORIGINS: ${PUBLIC_ORIGIN:-http://localhost:8080}
+
+services:
+  db:
+    image: pgvector/pgvector:pg17
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-books}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
+      POSTGRES_DB: ${POSTGRES_DB:-books}
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    networks: [data]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U \"$$POSTGRES_USER\" -d \"$$POSTGRES_DB\""]
+      interval: 3s
+      timeout: 3s
+      retries: 30
+    stop_grace_period: 30s
+    mem_limit: ${DB_MEM_LIMIT:-512m}
+    logging: *logging
+
+  # One-shot: applies backend/migrations/*.sql (each exactly once, recorded in
+  # schema_migrations), then exits 0. api and worker wait for it.
+  migrate:
+    build: { context: ./backend, target: api }
+    image: book-summarizer-api:latest
+    command: ["python", "-m", "app.migrate"]
+    restart: "no"
+    environment:
+      DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-books}:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}@db:5432/${POSTGRES_DB:-books}
+      AI_PROVIDER: fake                                          # migrations never call a model
+      JWT_SECRET: migrate-only-never-used-to-sign-tokens-0123456789  # required by settings, unused here
+    depends_on:
+      db: { condition: service_healthy }
+    networks: [data]
+    logging: *logging
+
+  api:
+    <<: *backend
+    build: { context: ./backend, target: api }
+    image: book-summarizer-api:latest
+    environment:
+      <<: *backend-env
+      EMBEDDING_THREADS: ${API_EMBEDDING_THREADS:-2}
+      # Questions must finish inside Nginx's 90 s (and a tunnel's 100 s): bounded quota
+      # wait + one model timeout + one retry. The worker keeps the longer defaults.
+      QUOTA_MAX_WAIT_INTERACTIVE_SECONDS: ${API_QUOTA_MAX_WAIT_SECONDS:-20}
+      GROQ_TIMEOUT_SECONDS: ${API_GROQ_TIMEOUT_SECONDS:-30}
+      GROQ_MAX_RETRIES: ${API_GROQ_MAX_RETRIES:-1}
+      AZURE_OPENAI_TIMEOUT_SECONDS: ${API_AZURE_TIMEOUT_SECONDS:-30}
+      AZURE_OPENAI_MAX_RETRIES: ${API_AZURE_MAX_RETRIES:-1}
+    networks: [edge, data]
+    mem_limit: ${API_MEM_LIMIT:-768m}
+
+  worker:
+    <<: *backend
+    build: { context: ./backend, target: worker }
+    image: book-summarizer-worker:latest
+    environment:
+      <<: *backend-env
+      EMBEDDING_THREADS: ${WORKER_EMBEDDING_THREADS:-4}
+    networks: [data, egress]      # egress: reach the AI provider / model download
+    # SIGTERM: the worker finishes its current step and stops; if it takes longer, it is
+    # killed and the job resumes from its checkpoints after the lease expires (90 s).
+    stop_grace_period: 30s
+    mem_limit: ${WORKER_MEM_LIMIT:-1536m}
+
+  frontend:
+    build:
+      context: ./frontend
+      args:
+        NEXT_PUBLIC_API_URL: /api   # same-origin; compiled into the bundle at build time
+    image: book-summarizer-frontend:latest
+    restart: unless-stopped
+    networks: [edge]
+    mem_limit: ${FRONTEND_MEM_LIMIT:-256m}
+    logging: *logging
+
+  nginx:
+    image: nginxinc/nginx-unprivileged:1.28-alpine
+    restart: unless-stopped
+    ports:
+      - "${NGINX_BIND:-127.0.0.1}:${NGINX_PORT:-8080}:8080"
+    volumes:
+      - ./deploy/nginx:/etc/nginx/conf.d:ro   # directory mount: edits are seen after a reload
+    read_only: true
+    tmpfs:
+      - /tmp:size=64m
+    depends_on:
+      api: { condition: service_healthy }
+      frontend: { condition: service_healthy }
+    networks: [edge]
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8080/api/health"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+    mem_limit: ${NGINX_MEM_LIMIT:-64m}
+    logging: *logging
+
+networks:
+  edge: {}                        # nginx <-> frontend, api
+  data: { internal: true }        # db <-> migrate, api, worker (no internet, no host access)
+  egress: {}                      # worker's outbound internet
+
+volumes:
+  pgdata: {}
+  uploads: {}
+  models: {}

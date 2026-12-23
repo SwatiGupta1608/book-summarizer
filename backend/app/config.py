@@ -43,6 +43,10 @@ class Settings(BaseSettings):
     # --- uploads (must be the SAME directory for the API and the worker) ---
     upload_dir: Path = BACKEND_DIR / "data" / "uploads"
     max_upload_mb: int = 50
+    # Abuse / free-quota protection for a public demo (0 = unlimited). Rolling 24 h, per user.
+    max_uploads_per_user_per_day: int = Field(default=10, ge=0)
+    max_questions_per_user_per_day: int = Field(default=100, ge=0)
+    max_book_pages: int = Field(default=1500, ge=1)  # longer documents fail with a clear message
 
     # --- AI provider ---
     #   azure: Azure OpenAI chat + Azure OpenAI embeddings (1536 dims)
@@ -85,6 +89,7 @@ class Settings(BaseSettings):
     groq_max_input_tokens: int = Field(default=6000, ge=2000)
 
     # --- local embeddings (used with AI_PROVIDER=groq) ---
+    embedding_threads: int = Field(default=0, ge=0)  # ONNX Runtime threads for local embeddings; 0 = all cores
     local_embedding_model: str = "BAAI/bge-small-en-v1.5"
     embedding_cache_dir: Path = BACKEND_DIR / "data" / "models"  # downloaded once, then reused offline
 
@@ -128,6 +133,11 @@ class Settings(BaseSettings):
 
     @model_validator(mode="after")
     def _check_azure(self):
+        # The example value is public, and long enough to pass min_length: refuse it.
+        weak = self.jwt_secret.lower()
+        if is_unset(self.jwt_secret) or "change-me" in weak or len(set(self.jwt_secret)) < 8:
+            raise ValueError("JWT_SECRET is a placeholder or too weak. Generate one with: "
+                             "python3 -c \"import secrets; print(secrets.token_urlsafe(48))\"")
         if self.ai_provider == "azure":
             missing = [
                 name

@@ -306,7 +306,8 @@ class LocalEmbedder:
                     from fastembed import TextEmbedding
                     from tokenizers import Tokenizer
 
-                    model = TextEmbedding(self.embed_model, cache_dir=str(self.cache_dir))
+                    model = TextEmbedding(self.embed_model, cache_dir=str(self.cache_dir),
+                                          threads=get_settings().embedding_threads or None)
                     # A private copy of the tokenizer WITHOUT truncation/padding, so
                     # token counts are real (the model's own one truncates at 512).
                     counter = Tokenizer.from_str(model.model.tokenizer.to_str())

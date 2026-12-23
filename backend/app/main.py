@@ -6,6 +6,7 @@ All routes live under /api. Interactive docs: http://localhost:8000/api/docs
 """
 
 import logging
+import re
 import time
 import uuid
 
@@ -51,12 +52,18 @@ def ai_error(_request: Request, exc: AIServiceError):
     return JSONResponse({"detail": str(exc)}, status_code=exc.status)
 
 
+_REQUEST_ID = re.compile(r"[A-Za-z0-9._-]{1,64}")
+
+
 # ---------- request id + access log + last-resort 500 ----------
 # Registered BEFORE CORS so CORS wraps it: even our 500 responses get CORS
 # headers, otherwise the browser would hide the error as a "network error".
 @app.middleware("http")
 async def request_context(request: Request, call_next):
-    rid = request.headers.get("x-request-id") or uuid.uuid4().hex[:16]
+    # Accept a caller's (e.g. Nginx's) request id only if it is short and plain,
+    # so log lines can't be forged or flooded through this header.
+    incoming = request.headers.get("x-request-id", "")
+    rid = incoming if _REQUEST_ID.fullmatch(incoming) else uuid.uuid4().hex[:16]
     token = request_id_var.set(rid)
     start = time.perf_counter()
     try:

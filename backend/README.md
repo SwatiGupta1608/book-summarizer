@@ -129,6 +129,9 @@ This is a deterministic stand-in, so the database, worker, API and UI can run wi
 | `SUMMARY_STRATEGY` | `auto` | `hybrid` (summarize selected evidence; ~15–20 requests per 500-page book), `full` (every word; ~70 requests) or `auto` (hybrid with Groq, full otherwise) |
 | `SUMMARY_MAX_SECTIONS` / `SUMMARY_MIN_SECTION_WORDS` | 12 / 3000 | Hybrid: at most this many sections (one request each); short books get fewer |
 | `SUMMARY_EVIDENCE_WORDS` / `SUMMARY_MIN_SECTION_EVIDENCE_WORDS` | 18000 / 400 | Hybrid: excerpt words sent per book, and the minimum per section |
+| `MAX_UPLOADS_PER_USER_PER_DAY` / `MAX_QUESTIONS_PER_USER_PER_DAY` | 10 / 100 (Docker `.env.example`: 3 / 20) | Per-user rolling 24 h limits to protect the free AI quota; 429 with `Retry-After`. 0 = unlimited |
+| `MAX_BOOK_PAGES` | 1500 | Longer documents fail with a clear message (the verified 520-page book fits) |
+| `EMBEDDING_THREADS` | 0 (all cores) | ONNX Runtime threads for local embeddings (Docker: api 2, worker 4) |
 | `SOFFICE_PATH` / `DOC_CONVERT_TIMEOUT_SECONDS` | auto / 180 | LibreOffice binary and conversion timeout |
 | `WORKER_POLL_SECONDS` | 2 | Queue polling interval |
 | `JOB_HEARTBEAT_SECONDS` / `JOB_LEASE_SECONDS` | 20 / 90 | Lease renewal interval; a job whose heartbeat is older than the lease is taken over by another worker and resumed from its checkpoints |
@@ -136,6 +139,17 @@ This is a deterministic stand-in, so the database, worker, API and UI can run wi
 | `QUOTA_INTERACTIVE_RESERVE_TOKENS` / `_REQUESTS` / `_DAY_TOKENS` | 3500 / 10 / 30000 | Groq quota that book processing leaves free for questions (per minute / per day / per day) |
 | `QUOTA_MAX_WAIT_INTERACTIVE_SECONDS` / `QUOTA_MAX_WAIT_BACKGROUND_SECONDS` | 30 / 300 | Longest wait for quota: a question then gets 503; a book is postponed |
 | `JOB_STALE_MINUTES` | 15 | Unused since migration 003 (replaced by the lease); still accepted |
+
+**In Docker** (root `docker-compose.yml`), these come from the **root** `.env`. Compose sets `DATABASE_URL`, `UPLOAD_DIR=/data/uploads` and `EMBEDDING_CACHE_DIR=/data/models` itself. `JWT_SECRET` values that are placeholders (for example the old `change-me-…` example) or too uniform are refused at startup.
+
+### Docker images (`backend/Dockerfile`)
+| Target | Contents | Command |
+|---|---|---|
+| `api` | Python 3.12 slim, hash-pinned deps from `requirements.lock`, `app/`, `migrations/`; user `app` (uid 10001) | `uvicorn app.main:app --proxy-headers` (also used for `python -m app.migrate`) |
+| `worker` | `api` + LibreOffice Writer (headless, no GUI) + Liberation/DejaVu/Carlito/Caladea fonts | `python -m app.worker` |
+| `test` | `worker` + `tests/`, `scripts/` (+ LibreOffice Calc for one fixture) | `python -m pytest -q` |
+
+To update dependencies: edit `requirements.txt`, then run `uv pip compile --universal --python-version 3.12 --generate-hashes requirements.txt -o requirements.lock`.
 | `LOG_LEVEL` | `INFO` | |
 
 With `AI_PROVIDER=azure` or `groq` and a required value missing, the API and worker refuse to start and name the missing variables, never their values. Check with `.venv/bin/python -m app.azure_check` or `app.groq_check`.
@@ -154,6 +168,7 @@ With `AI_PROVIDER=azure` or `groq` and a required value missing, the API and wor
 | `app/reindex.py` | Reports each book's embedding model and who wrote its summary (flags offline test summaries); re-embeds (`--apply`, `--book`) or explicitly queues a full re-run (`--book <id> --resummarize`, uses AI quota) |
 | `app/plan.py` | Dry run for a document: worst-case requests/tokens for both strategies against the remaining daily quota; `--evidence` also shows the selected sections (no chat calls) |
 | `scripts/e2e_check.py` | End-to-end check against the running API and worker, for any provider (see [VERIFICATION](../docs/VERIFICATION.md)) |
+| `Dockerfile`, `requirements.lock` | Container images (api, worker, test) and the hash-pinned cross-platform lock |
 | `tests/` | Unit and regression tests: chunking, the 100-word loop, `.doc` handling, the long-input budget, Groq/embeddings, and Phase 2 (`test_phase2.py`: evidence, budgets, shared quota, checkpoints, leases, deferral). DB tests skip when Postgres is down. `tests/fixtures/harbor-almanac.doc` is a genuine Word 97 file. |
 
 ## More documentation

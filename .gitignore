@@ -1,3 +1,8 @@
 .DS_Store
 # The assignment brief is not part of the code
 Coding Assignment 1.pdf
+
+# Local database backups (never commit)
+backups/
+# Deployment secrets
+.env

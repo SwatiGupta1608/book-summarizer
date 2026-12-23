@@ -5,7 +5,9 @@ import uuid
 from pathlib import Path
 
 from fastapi import APIRouter, Depends, File, HTTPException, Request, Response, UploadFile, status
-from sqlalchemy import select
+from datetime import datetime, timedelta, timezone
+
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from ..config import get_settings
@@ -21,6 +23,23 @@ from ..services.qa import IncompatibleEmbeddings, answer_question
 log = logging.getLogger("books")
 SUPPORTED_SUFFIXES = {".pdf", ".doc"}  # legacy Word 97-2003 .doc; .docx is not supported yet
 router = APIRouter(prefix="/books", tags=["books"])
+
+
+def enforce_daily_limit(db: Session, model, user: User, limit: int, what: str) -> None:
+    """Per-user rolling 24 h limit (protects the shared free AI quota on a public demo).
+    429 with Retry-After = when the oldest counted item leaves the window."""
+    if not limit:
+        return
+    since = datetime.now(timezone.utc) - timedelta(hours=24)
+    n, oldest = db.execute(select(func.count(), func.min(model.created_at))
+                           .where(model.user_id == user.id, model.created_at > since)).one()
+    if n >= limit:
+        retry = max(int((oldest + timedelta(hours=24) - datetime.now(timezone.utc)).total_seconds()), 60)
+        log.warning("per-user daily limit reached", extra={"limit_kind": what, "limit": limit})
+        raise HTTPException(status.HTTP_429_TOO_MANY_REQUESTS,
+                            f"Daily limit reached: at most {limit} {what} per 24 hours on this demo. "
+                            f"Please try again in about {max(retry // 3600, 1)} hour(s).",
+                            headers={"Retry-After": str(retry)})
 
 
 def get_owned_book(book_id: str, db: Session, user: User) -> Book:
@@ -43,6 +62,7 @@ def upload_book(
     db: Session = Depends(get_db),
     user: User = Depends(current_user),
 ):
+    enforce_daily_limit(db, Book, user, get_settings().max_uploads_per_user_per_day, "uploads")
     max_bytes = get_settings().max_upload_mb * 1024 * 1024
     if int(request.headers.get("content-length") or 0) > max_bytes + 1024 * 1024:
         raise HTTPException(status.HTTP_413_CONTENT_TOO_LARGE, f"File larger than {get_settings().max_upload_mb} MB")
@@ -132,6 +152,7 @@ def ask(book_id: str, body: AskIn, db: Session = Depends(get_db), user: User = D
         raise HTTPException(status.HTTP_409_CONFLICT, "This book is still being processed. Try again when it's ready.")
     if book.status == "failed":
         raise HTTPException(status.HTTP_409_CONFLICT, "This book failed to process, so it can't be queried.")
+    enforce_daily_limit(db, Message, user, get_settings().max_questions_per_user_per_day, "questions")
 
     try:
         answer = answer_question(db, book, body.question)

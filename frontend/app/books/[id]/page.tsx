@@ -147,13 +147,13 @@ export default function BookPage({ params }: { params: Promise<{ id: string }> }
 
       {!book ? (
         !error && (
-          <div className="mt-6 grid gap-8 lg:grid-cols-5">
+          <div className="mt-6 grid grid-cols-1 gap-8 lg:grid-cols-5">
             <div className="h-96 animate-pulse rounded-2xl bg-stone-200/70 lg:col-span-2" />
             <div className="h-[32rem] animate-pulse rounded-2xl bg-stone-200/50 lg:col-span-3" />
           </div>
         )
       ) : (
-        <div className="mt-6 grid items-start gap-8 lg:grid-cols-5">
+        <div className="mt-6 grid grid-cols-1 items-start gap-8 lg:grid-cols-5">
           {/* ---------- Left: book + summary ---------- */}
           <section className="rounded-2xl border border-stone-200 bg-white p-6 shadow-sm lg:sticky lg:top-24 lg:col-span-2">
             <div className="flex gap-5">

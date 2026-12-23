@@ -1,11 +1,20 @@
 # API reference
 
-- **Base URL:** `http://localhost:8000/api` (local). Interactive docs: `/api/docs`. Schema: `/api/openapi.json`.
+- **Base URL:** `http://localhost:8080/api` with Docker Compose (through Nginx, same origin as the UI), or `http://localhost:8000/api` when the API runs natively. Interactive docs: `/api/docs`. Schema: `/api/openapi.json`.
 - **Auth:** `Authorization: Bearer <access_token>`, using the token from signup or login. Routes marked **Bearer** return `401` when the token is missing, invalid or expired (`{"detail": "Not authenticated" | "Invalid token" | "Session expired, please log in again"}`).
 - **Errors:** every error body is `{"detail": "<human-readable message>"}`.
   - Validation errors (422) name the field, e.g. `{"detail": "password: String should have at least 6 characters"}`.
   - Unhandled errors (500) also include `request_id`.
-- **Tracing:** every response carries an `X-Request-ID` header. Quote it when reporting a problem; it matches the server's log lines.
+- **Tracing:** every response carries an `X-Request-ID` header. Quote it when reporting a problem; it matches the server's log lines. A caller-supplied `X-Request-ID` is kept only if it is 1–64 characters of `[A-Za-z0-9._-]`; otherwise a new one is generated.
+- **Rate limits (Docker/Nginx, per client IP):**
+  - login and signup: 10/min (burst 5)
+  - uploads: 6/min (burst 3)
+  - questions: 20/min (burst 5)
+  - `/logs`: 30/min
+  - everything else: 240/min
+
+  Beyond these, Nginx returns `429` with an empty body. The API also enforces **per-user** daily limits (`429` with a JSON `detail` and `Retry-After`).
+- **Body size:** Nginx accepts up to 52 MB per request (a 50 MB file plus multipart overhead). The API enforces `MAX_UPLOAD_MB` (413).
 - **Ownership:** a book that doesn't exist, belongs to another user, or has a malformed id always returns `404 {"detail": "Book not found"}`.
 
 ## Shapes
@@ -67,6 +76,7 @@ These match `frontend/lib/types.ts`.
 | 413 | `File larger than 50 MB` | Checked from `Content-Length` and again while streaming |
 | 415 | e.g. `.docx isn't supported yet…`, `Only PDF and Word 97-2003 (.doc) files are supported`, `This file is not a valid PDF.`, `This looks like a .docx file renamed to .doc…`, `…It may be damaged.` | Wrong extension, content that doesn't match the extension (signature check), a renamed `.docx`, or a broken `.doc` container |
 | 422 | `file: Field required` | No `file` field |
+| 429 | `Daily limit reached: at most N uploads per 24 hours on this demo…` (+ `Retry-After`) | `MAX_UPLOADS_PER_USER_PER_DAY` |
 
 Problems found later by the worker don't produce an HTTP error. The book becomes `status: "failed"` with an `error` message instead. Examples: a scanned PDF, a password-protected file, no extractable text, LibreOffice missing, AI misconfiguration, or, with Groq, a book that needs more than a whole day's free quota ("This book needs up to N AI requests…").
 
@@ -114,7 +124,7 @@ curl -H "Authorization: Bearer $T" -F "file=@book.pdf" localhost:8000/api/books
 
 What it does:
 1. Checks that the book was indexed with the active embedding model.
-2. Embeds the question and retrieves the 6 nearest chunks of this book.
+2. Embeds the question and retrieves 6 chunks of this book by hybrid search (vector similarity fused with full-text matching).
 3. Asks the chat model (Azure OpenAI or Groq, per `AI_PROVIDER`) to answer only from those chunks.
 4. Validates the citations against the retrieved pages, then saves the answer.
 
@@ -124,8 +134,9 @@ What it does:
 | 401 / 404 | | |
 | 409 | `This book is still being processed…`, `This book failed to process…`, or `This book was indexed with a different AI configuration and must be re-indexed…` | The book isn't `ready`, or its chunks were embedded by another embedding model (fixed by `python -m app.reindex`) |
 | 422 | field message | Blank or too-long question; bad `session_id` |
+| 429 | `Daily limit reached: at most N questions per 24 hours on this demo…` (+ `Retry-After`) | `MAX_QUESTIONS_PER_USER_PER_DAY` |
 | 502 | `The AI service failed to respond…`, `…is not configured correctly…`, `…rejected this request…`, `…returned an empty answer…` | A provider error after the SDK's own retries, a wrong key or model name, a rejected request, or an empty reasoning-model reply |
-| 503 | `The AI service is busy. Please try again in a minute.`, `The AI service's daily free quota is used up…`, or `The embedding model could not be loaded…` | Per-minute rate limit (429) after retries; Groq daily quota exhausted; local embedding model unavailable |
+| 503 | `The AI service is busy. Please try again in a minute.` (after waiting at most 20 s for quota in Docker),  `The AI service's daily free quota is used up…`, or `The embedding model could not be loaded…` | Per-minute rate limit (429) after retries; Groq daily quota exhausted; local embedding model unavailable |
 
 ### `GET /books/{book_id}/messages`
 **Auth:** Bearer. Returns all of this user's Q&A for the book, from every session, oldest first. The UI groups them by `session_id`: the current window's session, plus "Past sessions".

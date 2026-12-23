@@ -527,3 +527,55 @@ def test_hybrid_retrieval_finds_rare_names_the_vectors_miss():
         other = retrieve(db, book.id, query_vec, k=4, query_text="telescope inventor")
         assert len(other) == 4  # no lexical hit: falls back to the vector ranking
         db.rollback()
+
+
+# ---------------------------------------------------------------- Phase 3: public-demo hardening
+@pytest.mark.parametrize("secret", ["change-me-to-a-long-random-string-at-least-32-chars", "a" * 48,
+                                    "<generate-a-long-random-secret>-padding-padding"])
+def test_weak_or_placeholder_jwt_secrets_are_refused(secret):
+    from app.config import Settings
+    with pytest.raises(ValueError, match="JWT_SECRET"):
+        Settings(jwt_secret=secret, ai_provider="fake", _env_file=None)
+
+
+def test_untrusted_request_ids_are_replaced():
+    from fastapi.testclient import TestClient
+
+    from app.main import app
+    c = TestClient(app)
+    ok = c.post("/api/logs", json={"message": "x"}, headers={"X-Request-ID": "trace-abc.123"})
+    assert ok.headers["x-request-id"] == "trace-abc.123"
+    bad = c.post("/api/logs", json={"message": "x"}, headers={"X-Request-ID": "evil\" id " + "x" * 100})
+    assert bad.headers["x-request-id"] != "evil" and len(bad.headers["x-request-id"]) <= 64
+
+
+@needs_db
+def test_per_user_daily_upload_limit_returns_429(monkeypatch, tmp_path):
+    from fastapi.testclient import TestClient
+
+    from app.db import SessionLocal
+    from app.main import app
+    from app.models import User
+    s = get_settings()
+    monkeypatch.setattr(s, "max_uploads_per_user_per_day", 1)
+    monkeypatch.setattr(s, "upload_dir", tmp_path)
+    c = TestClient(app)
+    email = f"lim-{uuid.uuid4().hex[:6]}@example.com"
+    token = c.post("/api/auth/signup", json={"email": email, "password": "limit-pass"}).json()["access_token"]
+    h = {"Authorization": f"Bearer {token}"}
+    pdf = make_long_pdf.build_pdf(synthetic_pages(2))
+    try:
+        assert c.post("/api/books", headers=h, files={"file": ("a.pdf", pdf, "application/pdf")}).status_code == 202
+        r = c.post("/api/books", headers=h, files={"file": ("b.pdf", pdf, "application/pdf")})
+        assert r.status_code == 429 and int(r.headers["retry-after"]) > 0 and "Daily limit" in r.json()["detail"]
+    finally:
+        with SessionLocal.begin() as db:
+            db.execute(User.__table__.delete().where(User.email == email))
+
+
+@needs_db
+def test_documents_over_the_page_limit_fail_clearly(pipeline, monkeypatch):
+    monkeypatch.setattr(get_settings(), "max_book_pages", 10)
+    pipeline.run()
+    book, job = pipeline.reload()
+    assert book.status == "failed" and "60 pages; the limit is 10" in book.error and job.status == "failed"

@@ -17,10 +17,22 @@ Upload a whole book, even one of 500+ pages, as a PDF or a legacy Word 97–2003
 - [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md): components, ingestion, summarization, Q&A, data model, errors, observability
 - [docs/API.md](docs/API.md): every endpoint with its auth, inputs, response shape and status codes
 - [docs/VERIFICATION.md](docs/VERIFICATION.md): how to reproduce the checks, the Day 1–3 results, and what is still pending
+- [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md): Docker Compose deployment, backups, rollback, resources, Linux VM
 - [backend/README.md](backend/README.md): backend configuration, supported formats, LibreOffice, Azure setup, tests
 - Live OpenAPI and Swagger UI while the API runs: http://localhost:8000/api/docs
 
-## Prerequisites (local)
+## Run it with Docker (production mode, recommended)
+
+One command starts the whole stack: Postgres + pgvector, migrations, the API, the worker, the Next.js production build and Nginx. Only Nginx is published, on `127.0.0.1:8080`.
+```bash
+cp .env.example .env && chmod 600 .env    # set POSTGRES_PASSWORD, JWT_SECRET, AI_PROVIDER + key
+docker compose up -d --build --wait
+open http://localhost:8080
+docker compose stop                       # stop; all data stays in the volumes
+```
+Backups, logs, worker restarts, adopting existing data, rollback and moving to a Linux VM are covered in [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md). Never run `docker compose down -v`, which deletes the data volumes.
+
+## Prerequisites (local development without Docker)
 
 | Tool | Version | Used for |
 |---|---|---|
@@ -35,7 +47,7 @@ brew install --cask libreoffice               # macOS
 sudo apt-get install -y libreoffice-writer    # Debian/Ubuntu
 ```
 
-## Run it locally
+## Run it locally (development)
 
 Use four terminals. All backend commands run from `backend/`.
 
@@ -120,4 +132,6 @@ backend/    FastAPI app, worker, migrations, tests, scripts (test-document gener
 docs/       Architecture, API reference, verification record
 ```
 
-Deployment is not done yet. The plan is a cloud VM running Docker Compose, not SaaS hosting.
+**Deployment:** a self-hosted Docker Compose stack (Nginx in front, everything else internal), verified on Apple Silicon and portable to a Linux VM. It is not publicly exposed yet. See [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md). No SaaS hosting is used.
+
+**Provider status:** Groq plus local embeddings is the verified real LLM. The mandatory Azure AI / AWS Bedrock integration and the Azure service requirement remain outstanding.

@@ -24,7 +24,8 @@ This file records how to reproduce the checks and what each day's run showed.
 | Real embeddings stored (model + size recorded per book) | – | ✅ 384 dims | ⏳ pending (`app.azure_check`) |
 | Real summary, exactly 100 words, grounded answers | – | ✅ verified | ⏳ pending |
 | Tokens and latency in `llm_calls` | word counts only | ✅ real token counts | ⏳ pending |
-| Hosted deployment | – | – | deferred |
+| Self-hosted Docker Compose deployment (Apple Silicon, `localhost:8080`) | ✅ isolated fake-provider stack: 25/25 e2e | ✅ existing data adopted; 3 real calls through Nginx | ⏳ pending |
+| Public deployment | – | – | Phase 4 |
 
 **The assignment requires Azure AI or AWS Bedrock.** Groq is a temporary real-LLM alternative that proves the pipeline with a real model. It does **not** satisfy the "Azure AI/AWS Bedrock" or "any Azure service" requirement.
 
@@ -86,6 +87,99 @@ To complete Azure verification:
 6. Record the results in the Day 3 section below.
 
 ---
+
+## Phase 3 (2026-12-23): containerized self-hosted deployment
+
+**What changed:**
+- Root `docker-compose.yml`: db, migrate, api, worker, frontend and nginx.
+- `backend/Dockerfile` (targets api, worker and test) with a hash-pinned universal lock.
+- `frontend/Dockerfile`: standalone build, `NEXT_PUBLIC_API_URL=/api`.
+- The Nginx reverse proxy.
+- Hardening: per-user daily limits, a page limit, bounded request ids, and weak-JWT rejection.
+- A data-adoption script and [DEPLOYMENT.md](DEPLOYMENT.md).
+
+All results below were measured on an Apple Silicon Mac: Docker Desktop VM with 8 CPUs and 5.8 GiB, Docker 29.7, Compose 5.4.
+
+### Images (linux/arm64)
+| Image | Size | User | Native libraries checked inside |
+|---|---|---|---|
+| `book-summarizer-api` | 695 MB | `app` (10001) | onnxruntime 1.32.0 (aarch64, CPUExecutionProvider), fastembed 0.10.0, tokenizers, numpy |
+| `book-summarizer-worker` | 1.2 GB | `app` (10001) | same, plus LibreOffice 7.4.7.2 (`/usr/bin/soffice`, headless) |
+| `book-summarizer-frontend` | 400 MB | `node` | Next.js 16.5.3 standalone |
+
+`docker compose config` validates. The build takes 4 min 40 s from scratch with no compiler: every pinned wheel exists for arm64 and amd64.
+
+### Data adoption: existing data preserved
+1. **Native processes stopped first:** the API, worker and dev frontend.
+2. **Dumps** from the old `backend` project's database are in `backups/`, which is gitignored and `chmod 700`: the pre-Phase-3 dump, the adoption dump, and copies of the earlier 002/003 dumps.
+3. **Restored into the new volume** with `deploy/adopt-local-data.sh`. The counts are identical to the source:
+
+   | Table | Rows |
+   |---|---|
+   | users | 43 |
+   | books | 61 |
+   | chunks | 3,397 |
+   | messages | 85 |
+   | llm_calls | 712 |
+   | ai_quota | 1 |
+   | ingestion_jobs | 61 |
+
+   All 61 uploaded files and the model cache (18 files) were copied. `migrate` then applied nothing, because the schema was current.
+4. **A second run refused** with "the new database already has 10 tables. Nothing was changed."
+5. **The old volume `backend_pgdata` and `backend/data/` are untouched**, which is the rollback path.
+6. **The verified 520-page book `329c71be…` works through Nginx:** `ready`, 100 words, `summary_model=openai/gpt-oss-20b`, 861 chunks, 8 messages in 2 sessions citing pp. 4/260/515. A second account gets 404 on the book, its messages and asking. No token gets 401.
+7. **After a full `docker compose stop` and `up`**, all rows, the 61 uploads and the model cache were still present.
+
+### Network, proxy and limits
+- Only `127.0.0.1:8080` is published. Host ports 5432, 8000 and 3000 are closed.
+- `/.env` and `/.git/config` return 404, and path traversal returns 400.
+- Security headers are present. The CSP applies to the app pages, and the browser reported 0 CSP violations.
+- `X-Request-ID`: a caller's `trace-abc.123` is kept end to end, and a malformed one is replaced. One header, not a duplicate (fixed during verification).
+- **Uploads:** 54 MB (decimal) → 413 "File larger than 50 MB". A 51.5 MB file, which is under 50 MiB, → 202, then failed in the worker with "could not be read as a PDF" and **0 AI calls**. `.png` → 415.
+- **Login burst:** 6 × 401, then 429 from Nginx.
+
+### Tests
+- `pytest`, natively on macOS and **inside the Linux `test` image** against an isolated `books_test` database: **112 passed in both**. That is the 106 earlier tests plus 6 for the hardening: placeholder or weak JWT secrets, request-id bounds, the per-user upload 429, and the page limit. LibreOffice `.doc` tests and the real local-model tests ran in Linux, with no skips.
+- The first container run found that one `.doc` test generates its fixture with LibreOffice **Calc**. Calc is now installed in the `test` target only, not in the production images.
+- **Isolated fake-provider stack** (project `bs-e2e`, its own empty volumes, port 18080; this also verified a fresh install) with `scripts/e2e_check.py` through its Nginx: **25/25 passed**. That covers the short PDF, `.doc` conversion as non-root in Linux, the 520-page book in 10 s, citations p. 4/260/515, the absent question, history and isolation.
+- **Shared quota across containers:** 6 threads in the api container and 6 in the worker raced one 1,000-token bucket at 200 tokens each. Successes were 2 + 3 = **exactly 5**.
+- **Worker crash:** SIGKILL during embedding at 64 of 490 chunks. A new worker took over when the 90 s lease expired, as attempt 2, reusing the pages and **320 of 490 embedded chunks**, and finished with 490 chunks and 100 words.
+- **Graceful restart** (`docker compose restart worker`): SIGTERM → "stopping after the current job" → "worker stopped" within about 1 s when idle, then a new worker started.
+
+### Real-model smoke test: 3 Groq calls
+1. `docker compose exec api python -m app.groq_check`: key accepted, model available, chat reply `ready`. Local embeddings: 384 dims, related 0.525 vs unrelated 0.253.
+2. An API question through Nginx on the 520-page book: 200 in 8.6 s (including the first-load of the embedding model). "The engineer Doran Pell built the Ninefold Lock… [p. 260]". Hybrid retrieval: 30 vector and 30 lexical hits, 2 chunks from the lexical side only.
+3. A browser question, asked in a second tab: "The Treaty of Lanternfall was signed on the island of Osk. p. 515".
+
+Groq afterwards reported **35 of 100 requests remaining**. The real 520-page summarization was **not** repeated.
+
+### Real-browser verification (Chrome via Playwright, headless)
+`http://localhost:8080`, real data: **10/10 passed**.
+- A logged-out visit redirects to `/login`.
+- UI login, and the library lists the book.
+- The 100-word summary is shown.
+- Expanded past sessions show the citation chips p. 4 and p. 260.
+- A second tab gets its own session id.
+- That tab's question shows up in the first tab's Past sessions.
+- Mobile at 390 px: no horizontal overflow, after fixing a grid overflow.
+- Logout works.
+- **Every browser request went to `http://localhost:8080` only**, and there were 0 console errors.
+
+Fixed during verification: on a 390 px phone the book page was 526 px wide. The implicit grid column grew to fit truncated text; `grid-cols-1` fixed it. That is a one-class change, not a redesign.
+
+On the fake stack: **4/4 passed**. UI signup, upload through the file picker, the progress line ("Reading the document" → "Choosing representative passages"), the "[Offline test summary]" label in the library, and "Offline test summary (made without an AI model). It needs to be regenerated." on the book page.
+
+### Resources
+These are the measurements in [DEPLOYMENT.md](DEPLOYMENT.md#resources-measured-on-apple-silicon-8-gb):
+- **Idle:** about 0.45 GiB in total.
+- **Worker peak:** 387 MiB and 461% CPU while embedding 520 pages with real `bge-small` (299 s on 4 threads).
+- **Recommendation:** at least 3 GiB for Docker Desktop, 4 GiB comfortable; a 4 GB VM for Linux.
+
+### Not verified in Phase 3
+- **Public HTTPS hostname or tunnel:** Phase 4. The same-origin `/api` design and the request bounds are ready for it.
+- **amd64 image build:** the Dockerfiles and lock are platform-neutral, but only arm64 was built here.
+- **A real (non-fake) upload through the containers:** skipped to save quota. The real pipeline was verified in Phase 2, and the containers run the same code; containerized ingestion was verified with the fake provider.
+- **Azure OpenAI and AWS Bedrock:** still never called. This is the assignment's outstanding provider requirement.
 
 ## Phase 2 (2026-12-23): large books on the free tier
 
