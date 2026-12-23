@@ -50,6 +50,7 @@ class Usage:
     prompt_tokens: int | None = None
     completion_tokens: int | None = None
     wait_s: float = 0.0  # time spent waiting for rate-limit quota before sending (not model latency)
+    truncated: bool = False  # the completion stopped at the token limit (finish_reason "length")
 
 
 def estimate_prompt_tokens(messages: list[dict]) -> int:
@@ -61,10 +62,13 @@ def estimate_prompt_tokens(messages: list[dict]) -> int:
 # full-width brackets ("【p. 4】"). Normalize so citation parsing, word counts and
 # the UI all see plain text.
 _ODD_SPACES = re.compile(r"[\u00a0\u2007\u2009\u202f]")
+# ...and Unicode hyphens in page ranges ("p. 17\u201118"): plain "-".
+_ODD_HYPHENS = re.compile(r"[\u2010\u2011\u2012]")
 
 
 def clean_model_text(text: str) -> str:
-    return _ODD_SPACES.sub(" ", text).replace("【", "[").replace("】", "]").strip()
+    text = _ODD_HYPHENS.sub("-", _ODD_SPACES.sub(" ", text))
+    return text.replace("【", "[").replace("】", "]").strip()
 
 
 # ---------------------------------------------------------------- rate limiting
@@ -167,7 +171,8 @@ class AzureProvider:
         )
         u = resp.usage
         return (resp.choices[0].message.content or "").strip(), Usage(
-            u.prompt_tokens if u else None, u.completion_tokens if u else None
+            u.prompt_tokens if u else None, u.completion_tokens if u else None,
+            truncated=resp.choices[0].finish_reason == "length",
         )
 
 
@@ -255,6 +260,7 @@ class GroqProvider:
             # e.g. the reasoning used the whole completion budget (finish_reason=length)
             raise EmptyCompletion(choice.finish_reason, usage)
         if choice.finish_reason == "length":
+            usage.truncated = True
             log.warning("completion hit max_completion_tokens; answer may be cut off",
                         extra={"purpose": purpose, "max_completion_tokens": completion_budget})
         return content, usage
@@ -501,10 +507,12 @@ class AI:
 
     # ---- chat
     def chat(self, messages: list[dict], purpose: str, temperature: float = 0.3, max_tokens: int = 800) -> str:
-        text, _ = self._call(
+        """The model's text. self.last_truncated tells whether it stopped at the token limit."""
+        text, usage = self._call(
             purpose, self.provider.chat_model,
             lambda: self.provider.chat(messages, purpose, temperature, max_tokens),
         )
+        self.last_truncated = bool(getattr(usage, "truncated", False))
         return clean_model_text(text)
 
     def daily_usage(self) -> tuple[int, int]:

@@ -13,21 +13,65 @@ import { Alert, BookCover, Icon, icons, StatusBadge, timeAgo } from "../../compo
 
 const SUGGESTIONS = ["Who is the main character?", "What are the central themes?", "How does the story end?"];
 
-// Render "[p. 42]" and "[converted p. 42]" (page of a .doc's PDF conversion) as small chips.
-const CITATION = /(\[(?:converted )?p\.\s?\d+(?:\s?[-–]\s?\d+)?\])/g;
-function AnswerText({ text }: { text: string }) {
+// Answers are plain text with a little Markdown: line breaks, "- " bullet lines and **bold**.
+// Citations "[p. 42]", "[p. 3-4]", "[converted p. 7]", and a group "[p. 4, p. 9]", render as small
+// chips. Text is rendered as React text nodes only (never as HTML), so nothing in it can inject markup.
+const CITATION = /(\[(?:converted )?p\.\s?\d+(?:\s?[-–‑]\s?\d+)?(?:,\s?(?:(?:converted )?p\.\s?)?\d+(?:\s?[-–‑]\s?\d+)?)*\])/g;
+const BOLD = /(\*\*[^*\n]+\*\*)/g;
+
+function Inline({ text }: { text: string }) {
   return (
     <>
       {text.split(CITATION).map((part, i) =>
         i % 2 === 1 ? ( // split() with a capture group puts the matches at odd indexes
-          <span key={i} className="mx-0.5 inline-block rounded bg-amber-100 px-1.5 py-px text-xs font-medium text-amber-800">
-            {part.slice(1, -1)}
-          </span>
-        ) : (
           part
+            .slice(1, -1)
+            .split(/,\s?/)
+            .map((p, j) => (
+              <span key={`${i}-${j}`} className="mx-0.5 inline-block rounded bg-amber-100 px-1.5 py-px text-xs font-medium text-amber-800">
+                {/^\d/.test(p) ? `p. ${p}` : p}
+              </span>
+            ))
+        ) : (
+          part.split(BOLD).map((t, j) =>
+            j % 2 === 1 ? <strong key={`${i}-${j}`} className="font-semibold">{t.slice(2, -2)}</strong> : t,
+          )
         ),
       )}
     </>
+  );
+}
+
+function AnswerText({ text }: { text: string }) {
+  // Group consecutive "- " / "* " lines into one list; other lines become paragraphs.
+  const blocks: { list: boolean; lines: string[] }[] = [];
+  for (const raw of text.split("\n")) {
+    const line = raw.trim();
+    if (!line) continue;
+    const bullet = /^[-*•]\s+/.test(line);
+    const content = bullet ? line.replace(/^[-*•]\s+/, "") : line;
+    const last = blocks[blocks.length - 1];
+    if (last && last.list === bullet && bullet) last.lines.push(content);
+    else blocks.push({ list: bullet, lines: [content] });
+  }
+  return (
+    <div className="space-y-2">
+      {blocks.map((b, i) =>
+        b.list ? (
+          <ul key={i} className="list-disc space-y-1 pl-5">
+            {b.lines.map((l, j) => (
+              <li key={j}>
+                <Inline text={l} />
+              </li>
+            ))}
+          </ul>
+        ) : (
+          <p key={i}>
+            <Inline text={b.lines[0]} />
+          </p>
+        ),
+      )}
+    </div>
   );
 }
 

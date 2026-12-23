@@ -56,3 +56,31 @@ def test_fake_answer_quotes_fact_split_across_two_sentences():
     prompt = f"<<<\n{source}\n>>>\n\nQuestion: What was the spring at Varnholt called?"
     text, _ = FakeProvider().chat([{"role": "user", "content": prompt}], "answer", 0, 100)
     assert "Glass Spring" in text and "[p. 3-4]" in text
+
+
+def test_grouped_citations_are_split_and_each_page_validated():
+    from app.services.ai import clean_model_text
+    from app.services.qa import split_grouped_citations
+    # the real Groq answer used U+2011 hyphens and one bracket for several pages
+    raw = clean_model_text("Ingrid, ferry captain [p. 4\u20115, p. 90, p. 260]")
+    out, removed = check_citations(split_grouped_citations(raw), SHOWN, converted=False)
+    assert out == "Ingrid, ferry captain [p. 4-5] [p. 260]"
+    assert removed == ["[p. 90]"]
+
+
+def test_grouped_converted_citations_keep_their_prefix():
+    from app.services.qa import split_grouped_citations
+    assert split_grouped_citations("x [converted p. 2, 3]") == "x [converted p. 2] [converted p. 3]"
+
+
+def test_truncated_answer_keeps_whole_lines_and_says_so():
+    from app.services.qa import SHORTENED, shorten_truncated
+    cut = "The book names:\n- Ingrid [p. 4]\n- Jory [p. 260]\n- Orla, a widowed brewer [p. 2"
+    out = shorten_truncated(cut)
+    assert out == "The book names:\n- Ingrid [p. 4]\n- Jory [p. 260]\n\n" + SHORTENED
+    assert shorten_truncated("Ilsabet founded it [p. 4]. She also built the") == "Ilsabet founded it [p. 4].\n\n" + SHORTENED
+
+
+def test_prompt_forbids_excerpt_numbers_and_explains_partial_lists():
+    from app.services.qa import SYSTEM
+    assert "Never mention the excerpts" in SYSTEM and "not necessarily the whole book" in SYSTEM

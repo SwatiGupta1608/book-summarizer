@@ -34,13 +34,26 @@ _LEXICAL = text("""
 # [p. 12]  [p. 3-4]  [pp. 3-4]  [converted p. 7]  [page 12] (case-insensitive)
 CITATION = re.compile(r"\[(converted\s+)?(?:pp?\.|pages?)\s*(\d+)(?:\s*[-–]\s*(\d+))?\]", re.IGNORECASE)
 INSUFFICIENT = "The book doesn't provide enough information to answer that."
+# One bracket holding several pages, "[p. 17-18, p. 298; 300]": split into one citation each,
+# so every page goes through check_citations and the UI shows one chip per citation.
+_ONE = r"(?:(?:converted\s+)?(?:pp?\.|pages?)\s*)?\d+(?:\s*[-–]\s*\d+)?"
+_GROUPED = re.compile(r"\[((?:converted\s+)?(?:pp?\.|pages?)\s*\d+(?:\s*[-–]\s*\d+)?(?:\s*[,;]\s*" + _ONE + r")+)\]",
+                      re.IGNORECASE)
+_PAGE_NUM = re.compile(r"\d+(?:\s*[-–]\s*\d+)?")
+SHORTENED = "(Answer shortened. Ask a narrower question for more detail.)"
 
 SYSTEM = (
     "You answer questions about a book using ONLY the excerpts provided. "
     "After each claim, cite the page it came from as [p. N], using a page number from that "
-    "excerpt's header. Do not use outside knowledge. If the excerpts do not contain enough "
+    "excerpt's header; cite several pages as separate brackets, like [p. 4] [p. 9]. "
+    "Do not use outside knowledge. Never mention the excerpts or their numbers: the reader "
+    "only sees the book's pages. If the excerpts do not contain enough "
     f'information, reply exactly "{INSUFFICIENT}" and then, in one sentence, say what the '
-    "excerpts do cover. Be concise."
+    "book's passages you were given do cover. "
+    "If the question asks for everything of a kind (all characters, every event, a full list), "
+    "first say in one sentence that the list covers only the passages found for this question, "
+    "not necessarily the whole book. Write lists as lines starting with \"- \", one item per "
+    "line, each item once, at most 12 items. Be concise."
 )
 
 
@@ -90,6 +103,24 @@ def retrieve(db: Session, book_id: uuid.UUID, query_vec: list[float], k: int = T
     log.info("retrieved", extra={"book_id": str(book_id), "vector_hits": len(vec), "lexical_hits": len(lex),
                                  "from_lexical_only": len(missing)})
     return [by_idx[i] for i in top]
+
+
+def split_grouped_citations(text: str) -> str:
+    """'[p. 17-18, p. 298]' -> '[p. 17-18] [p. 298]' (the converted prefix is kept for each)."""
+    def split(m: re.Match) -> str:
+        prefix = "converted p." if m.group(1).lower().startswith("converted") else "p."
+        return " ".join(f"[{prefix} {n}]" for n in _PAGE_NUM.findall(m.group(1)))
+    return _GROUPED.sub(split, text)
+
+
+def shorten_truncated(text: str) -> str:
+    """An answer cut off at the token limit: keep whole lines (or sentences) and say so."""
+    text = re.sub(r"\[[^\]]*$", "", text).rstrip()          # a citation cut in half
+    if "\n" in text:
+        text = text.rsplit("\n", 1)[0].rstrip()              # drop the unfinished last line
+    elif (end := max(text.rfind(". "), text.rfind(".["), text.rfind("] "))) > 0:
+        text = text[: end + 1].rstrip()
+    return f"{text}\n\n{SHORTENED}" if text else SHORTENED
 
 
 def check_citations(answer: str, chunks: list[Chunk], converted: bool) -> tuple[str, list[str]]:
@@ -142,6 +173,10 @@ def answer_question(db: Session, book: Book, question: str) -> str:
         [{"role": "system", "content": system}, {"role": "user", "content": user}],
         purpose="answer", temperature=0.1, max_tokens=600,
     )
+    raw = split_grouped_citations(raw)
+    if getattr(ai, "last_truncated", False):
+        log.warning("answer hit the token limit; shortened", extra={"book_id": str(book_id)})
+        raw = shorten_truncated(raw)
     answer, removed = check_citations(raw, chunks, converted_pages)
     if removed:
         log.warning("removed citations to pages not shown to the model",

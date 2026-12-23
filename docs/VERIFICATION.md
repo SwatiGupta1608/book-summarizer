@@ -120,6 +120,22 @@ To complete Azure verification:
 - **Real Groq calls:** 0.
 - **Not yet verified:** access from an independent network (the requested phone test on mobile data). Every check above ran from this Mac over the internet through Microsoft's relay.
 
+### Answer quality and layout fixes (after the first evaluator-style question)
+A real question through the public URL, "what all are the characters in book" (1 Groq call), showed four problems:
+- The answer stopped at the token limit, mid-citation ("[p. 271").
+- It referred to "Excerpts 1–6", the prompt's internal labels.
+- It cited pages in groups with U+2011 hyphens ("[p. 17‑18, p. 298]"). Those groups slipped past citation validation and weren't shown as chips.
+- The UI showed its Markdown list as one run-on paragraph with literal `**`.
+
+Fixes:
+- A truncated answer is cut back to its last complete line and ends with "(Answer shortened…)".
+- Grouped citations are split, and each page is validated against the pages shown.
+- Unicode hyphens are normalized.
+- The prompt forbids mentioning excerpts, asks for one bullet per item with no repeats, and makes "list all…" answers say they cover only the passages found.
+- The UI renders paragraphs, bullet lists, **bold** and one chip per cited page, using text nodes only, never HTML.
+
+Results: 4 new tests; `pytest` **117 passed**; the stored answer re-rendered in Chrome as an 18-item list with 72 page chips and no `**`. Answers stored before the fix keep their original text. A new real answer under the new prompt has **not** been checked yet (it would cost 1 Groq call).
+
 ### Step 1: existing deployment re-checked (read-only)
 - Git: `main` one commit ahead of `origin/main` (`0bf0ea5`, Phase 3, not pushed); clean tree.
 - All services healthy. Only Nginx is published, on `127.0.0.1:8080`.
