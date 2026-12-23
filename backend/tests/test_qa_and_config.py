@@ -62,10 +62,28 @@ def test_grouped_citations_are_split_and_each_page_validated():
     from app.services.ai import clean_model_text
     from app.services.qa import split_grouped_citations
     # the real Groq answer used U+2011 hyphens and one bracket for several pages
-    raw = clean_model_text("Ingrid, ferry captain [p. 4\u20115, p. 90, p. 260]")
+    raw = clean_model_text("Ingrid, ferry captain [p. 3\u20114, p. 4\u20115, p. 90, p. 260]")
     out, removed = check_citations(split_grouped_citations(raw), SHOWN, converted=False)
-    assert out == "Ingrid, ferry captain [p. 4-5] [p. 260]"
-    assert removed == ["[p. 90]"]
+    assert out == "Ingrid, ferry captain [p. 3-4] [p. 260]"
+    assert removed == ["[p. 4-5]", "[p. 90]"]   # 4-5: page 5 was never retrieved
+
+
+def test_every_page_of_a_range_must_have_been_retrieved():
+    shown = [chunk(3, 4)]
+    for cited, kept in (("[p. 4]", True), ("[p. 3-4]", True), ("[p. 4-5]", False), ("[p. 2-4]", False)):
+        out, removed = check_citations(f"X {cited}.", shown, converted=False)
+        assert (out, removed) == ((f"X {cited}.", []) if kept else ("X.", [cited]))
+
+
+def test_a_range_spanning_a_gap_between_retrieved_chunks_is_removed():
+    shown = [chunk(3, 4), chunk(8, 9)]
+    out, removed = check_citations("Lock [p. 4-8]. Gate [p. 8-9].", shown, converted=False)
+    assert out == "Lock. Gate [p. 8-9]." and removed == ["[p. 4-8]"]
+
+
+def test_converted_ranges_are_validated_page_by_page():
+    out, removed = check_citations("Otter [converted p. 2-3] and [converted p. 3-5].", [chunk(1, 3)], converted=True)
+    assert out == "Otter [converted p. 2-3] and." and removed == ["[converted p. 3-5]"]
 
 
 def test_grouped_converted_citations_keep_their_prefix():
@@ -73,12 +91,46 @@ def test_grouped_converted_citations_keep_their_prefix():
     assert split_grouped_citations("x [converted p. 2, 3]") == "x [converted p. 2] [converted p. 3]"
 
 
-def test_truncated_answer_keeps_whole_lines_and_says_so():
+def test_truncated_list_drops_the_item_cut_mid_citation():
     from app.services.qa import SHORTENED, shorten_truncated
     cut = "The book names:\n- Ingrid [p. 4]\n- Jory [p. 260]\n- Orla, a widowed brewer [p. 2"
-    out = shorten_truncated(cut)
-    assert out == "The book names:\n- Ingrid [p. 4]\n- Jory [p. 260]\n\n" + SHORTENED
+    assert shorten_truncated(cut) == "The book names:\n- Ingrid [p. 4]\n- Jory [p. 260]\n\n" + SHORTENED
+
+
+def test_truncated_clipped_first_sentence_leaves_only_the_notice():
+    from app.services.qa import SHORTENED, shorten_truncated
+    assert shorten_truncated("Ilsabet founded the city of") == SHORTENED
+    assert shorten_truncated("Founded by Ilsabet [p. 4] and later the") == SHORTENED   # "] " is no sentence end
+    assert shorten_truncated("The lock is described on pp. 3") == SHORTENED             # nor the "." of "pp."
+
+
+def test_truncated_keeps_complete_sentences_and_their_citations():
+    from app.services.qa import SHORTENED, shorten_truncated
     assert shorten_truncated("Ilsabet founded it [p. 4]. She also built the") == "Ilsabet founded it [p. 4].\n\n" + SHORTENED
+    assert shorten_truncated("It is shown on p. 4 of the map. Then [p. 9") == "It is shown on p. 4 of the map.\n\n" + SHORTENED
+    assert shorten_truncated("The treaty was signed. [p. 4] Later the") == "The treaty was signed. [p. 4]\n\n" + SHORTENED
+    done = "Names:\n- Ingrid [p. 4]\n- Orla, a brewer. [p. 2]"   # last item complete: kept
+    assert shorten_truncated(done) == done + "\n\n" + SHORTENED
+
+
+def test_answers_that_did_not_hit_the_limit_are_not_shortened(monkeypatch):
+    import uuid
+
+    from app.services import qa
+
+    class StubAI:
+        last_truncated = False
+        def __init__(self, book_id=None): ...
+        def embed_query(self, text): return [0.0]
+        def chat(self, *a, **k): return "Ilsabet founded it [p. 4] and later the"   # looks cut, but was not
+
+    monkeypatch.setattr(qa, "AI", StubAI)
+    monkeypatch.setattr(qa, "check_compatible", lambda book, ai: None)
+    monkeypatch.setattr(qa, "retrieve", lambda *a, **k: [SimpleNamespace(page_start=3, page_end=4, text="...")])
+    book = SimpleNamespace(id=uuid.uuid4(), title="T", file_path="b.pdf")
+    assert qa.answer_question(None, book, "who?") == "Ilsabet founded it [p. 4] and later the"
+    StubAI.last_truncated = True
+    assert qa.answer_question(None, book, "who?") == qa.SHORTENED
 
 
 def test_prompt_forbids_excerpt_numbers_and_explains_partial_lists():

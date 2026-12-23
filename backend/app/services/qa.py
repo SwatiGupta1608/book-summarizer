@@ -113,18 +113,30 @@ def split_grouped_citations(text: str) -> str:
     return _GROUPED.sub(split, text)
 
 
+# End of a complete sentence: . ! or ? (not the period of a "p." / "pp." page label), optional
+# closing quotes or brackets, then any citations that belong to it, then a space or the end.
+_SENTENCE_END = re.compile(r"(?<!\bp)(?<!\bpp)[.!?][\"')]*(?:[ \t]*\[[^\]\n]*\])*(?=\s|$)", re.IGNORECASE)
+_LIST_ITEM = re.compile(r"^\s*(?:[-*•]|\d+[.)])\s+")
+
+
 def shorten_truncated(text: str) -> str:
-    """An answer cut off at the token limit: keep whole lines (or sentences) and say so."""
-    text = re.sub(r"\[[^\]]*$", "", text).rstrip()          # a citation cut in half
-    if "\n" in text:
-        text = text.rsplit("\n", 1)[0].rstrip()              # drop the unfinished last line
-    elif (end := max(text.rfind(". "), text.rfind(".["), text.rfind("] "))) > 0:
-        text = text[: end + 1].rstrip()
-    return f"{text}\n\n{SHORTENED}" if text else SHORTENED
+    """An answer cut off at the token limit. Keep complete lines before the last one, then
+    only the complete sentences of the last line (a cut-off list item is dropped whole),
+    and say it was shortened. Only answers that hit the limit come here."""
+    text = re.sub(r"\[[^\]\n]*$", "", text).rstrip()      # a citation cut in half
+    lines = text.split("\n")
+    last = lines.pop() if lines else ""
+    ends = [m.end() for m in _SENTENCE_END.finditer(last)]
+    if _LIST_ITEM.match(last):    # a list item counts only if it ends with a complete sentence
+        kept = last if ends and ends[-1] == len(last) else ""
+    else:
+        kept = last[: ends[-1]].rstrip() if ends else ""
+    body = "\n".join(lines + ([kept] if kept else [])).strip()
+    return f"{body}\n\n{SHORTENED}" if body else SHORTENED
 
 
 def check_citations(answer: str, chunks: list[Chunk], converted: bool) -> tuple[str, list[str]]:
-    """Keep only citations that point at pages the model was actually shown, and
+    """Keep only citations whose every page the model was actually shown, and
     write them in one format: [p. N] for PDFs, [converted p. N] for .doc books.
     Returns (cleaned answer, removed citations)."""
     shown = {p for c in chunks for p in range(c.page_start, c.page_end + 1)}
@@ -134,7 +146,7 @@ def check_citations(answer: str, chunks: list[Chunk], converted: bool) -> tuple[
     def fix(m: re.Match) -> str:
         a, b = int(m.group(2)), int(m.group(3) or m.group(2))
         a, b = min(a, b), max(a, b)
-        if not shown.intersection(range(a, b + 1)):
+        if not shown.issuperset(range(a, b + 1)):  # every page cited must have been retrieved
             removed.append(m.group(0))
             return ""
         return f"[{prefix} {a}]" if a == b else f"[{prefix} {a}-{b}]"
