@@ -6,7 +6,7 @@
   - Validation errors (422) name the field, e.g. `{"detail": "password: String should have at least 6 characters"}`.
   - Unhandled errors (500) also include `request_id`.
 - **Tracing:** every response carries an `X-Request-ID` header. Quote it when reporting a problem; it matches the server's log lines. A caller-supplied `X-Request-ID` is kept only if it is 1–64 characters of `[A-Za-z0-9._-]`; otherwise a new one is generated.
-- **Rate limits (Docker/Nginx, per client IP):**
+- **Rate limits (Docker/Nginx, per client IP).** Through the Cloudflare tunnel the client IP is the visitor's (`CF-Connecting-IP`, trusted only from the tunnel container); locally it is the Docker gateway, so all local clients share one key:
   - login and signup: 10/min (burst 5)
   - uploads: 6/min (burst 3)
   - questions: 20/min (burst 5)
@@ -14,6 +14,7 @@
   - everything else: 240/min
 
   Beyond these, Nginx returns `429` with an empty body. The API also enforces **per-user** daily limits (`429` with a JSON `detail` and `Retry-After`).
+- **Caching and transport headers:** every `/api/*` response has `Cache-Control: no-store`. Responses served over HTTPS through the tunnel also carry `Strict-Transport-Security: max-age=86400`; plain-HTTP localhost responses never do.
 - **Body size:** Nginx accepts up to 52 MB per request (a 50 MB file plus multipart overhead). The API enforces `MAX_UPLOAD_MB` (413).
 - **Ownership:** a book that doesn't exist, belongs to another user, or has a malformed id always returns `404 {"detail": "Book not found"}`.
 
@@ -48,6 +49,7 @@ These match `frontend/lib/types.ts`.
 | Status | Body | When |
 |---|---|---|
 | **201** | `Auth` | Account created; the user is logged in |
+| 403 | `Sign-up is closed on this demo. Please log in with the account you were given.` | `ALLOW_SIGNUP=false` (public demo): accounts are created by the operator |
 | 409 | `Email already registered` | The email exists, compared case-insensitively |
 | 422 | field message | Invalid email, or the password is too short or too long |
 

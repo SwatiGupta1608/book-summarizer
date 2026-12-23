@@ -579,3 +579,12 @@ def test_documents_over_the_page_limit_fail_clearly(pipeline, monkeypatch):
     pipeline.run()
     book, job = pipeline.reload()
     assert book.status == "failed" and "60 pages; the limit is 10" in book.error and job.status == "failed"
+
+
+def test_signup_can_be_closed_for_a_public_demo(monkeypatch):
+    from fastapi.testclient import TestClient
+
+    from app.main import app
+    monkeypatch.setattr(get_settings(), "allow_signup", False)
+    r = TestClient(app).post("/api/auth/signup", json={"email": "closed@example.com", "password": "closed-pass"})
+    assert r.status_code == 403 and "Sign-up is closed" in r.json()["detail"]

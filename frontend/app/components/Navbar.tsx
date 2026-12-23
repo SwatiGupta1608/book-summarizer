@@ -29,6 +29,7 @@ export default function Navbar() {
             </span>
             <button
               onClick={logout}
+              aria-label="Log out"
               className="flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-sm text-stone-600 hover:bg-stone-200/60 hover:text-stone-900"
             >
               <Icon d={icons.logout} className="h-4 w-4" />

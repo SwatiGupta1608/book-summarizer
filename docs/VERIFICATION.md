@@ -25,7 +25,7 @@ This file records how to reproduce the checks and what each day's run showed.
 | Real summary, exactly 100 words, grounded answers | – | ✅ verified | ⏳ pending |
 | Tokens and latency in `llm_calls` | word counts only | ✅ real token counts | ⏳ pending |
 | Self-hosted Docker Compose deployment (Apple Silicon, `localhost:8080`) | ✅ isolated fake-provider stack: 25/25 e2e | ✅ existing data adopted; 3 real calls through Nginx | ⏳ pending |
-| Public deployment | – | – | Phase 4 |
+| Public deployment (Cloudflare Quick Tunnel, temporary) | – | ⚠️ Phase 4: configured and hardened; **public URL not reachable** (Cloudflare never published the Quick Tunnel hostnames). Evaluator flow verified on `localhost:8080` only | ⏳ pending |
 
 **The assignment requires Azure AI or AWS Bedrock.** Groq is a temporary real-LLM alternative that proves the pipeline with a real model. It does **not** satisfy the "Azure AI/AWS Bedrock" or "any Azure service" requirement.
 
@@ -87,6 +87,98 @@ To complete Azure verification:
 6. Record the results in the Day 3 section below.
 
 ---
+
+## Phase 4 (2026-12-23): public demo and submission readiness
+
+**Outcome in one line.** Everything for a public demo is in place and verified locally: tunnel service, trusted real-IP handling, HSTS, `no-store`, closed sign-up, evaluator account, backups and docs. But **no public URL could be verified**: Cloudflare never published a DNS record for any of the three Quick Tunnel hostnames requested. **No result below comes from an external network.** Real Groq calls in Phase 4: **0** (the last call is from Phase 3, 14:40 UTC; `ai_quota` unchanged at 35 requests / 86,321 tokens for the day).
+
+### Step 1: existing deployment re-checked (read-only)
+- Git: `main` one commit ahead of `origin/main` (`0bf0ea5`, Phase 3, not pushed); clean tree.
+- All services healthy. Only Nginx is published, on `127.0.0.1:8080`.
+- The 520-page synthetic book: `ready`, 520 pages, 861 chunks, a 100-word `gpt-oss-20b` summary, 10 messages. It was **not** re-summarized.
+- API settings: provider `groq`, `openai/gpt-oss-20b`, hybrid summaries; per-user limits of 3 uploads and 20 questions per 24 h, 1,500 pages. The frontend bundle contains no `localhost:8000` and no mock flag.
+- Memory at idle: api 213 MiB, db 36, worker 56, frontend 78, nginx 12.5. Disk: 243 GiB free.
+
+### Public networking: attempted, blocked by the provider
+| Attempt | Connector | Registered with Cloudflare | DNS for the hostname | Edge with SNI, DNS bypassed |
+|---|---|---|---|---|
+| 1 | compose `tunnel` service (cloudflared 2026.12.2, arm64) | ✅ `del05`, QUIC | ❌ NXDOMAIN for 7+ min (1.1.1.1, 8.8.8.8 over DoH, system resolver) | – |
+| 2 | same container, restarted (new hostname) | ✅ | ❌ NXDOMAIN for 3 min | ❌ HTTP 530 |
+| 3 | host `cloudflared tunnel --url http://127.0.0.1:8080` (the spec's command) | ✅ | ❌ NXDOMAIN for 2 min | ❌ HTTP 530 |
+
+`trycloudflare.com` itself resolves, and the authoritative answer for each hostname was NXDOMAIN, so this is not a local DNS problem. cloudflarestatus.com listed no Tunnel or DNS incident at the time. Both tunnel processes were stopped, and `PUBLIC_ORIGIN` was set back to `http://localhost:8080`. To retry, follow *Public demo URL* in [DEPLOYMENT.md](DEPLOYMENT.md#public-demo-url-cloudflare-quick-tunnel-temporary).
+
+### Proxy hardening, verified on localhost
+| Check | Result |
+|---|---|
+| Local client sends `CF-Connecting-IP: 6.6.6.6` and `X-Forwarded-For: 7.7.7.7` | ignored: the Nginx log shows `172.24.0.1 peer=172.24.0.1` (the Docker gateway) |
+| Local client sends `X-Forwarded-Proto: https` | no HSTS header (trusted only from 172.31.250.6) |
+| `/api/*` responses | `Cache-Control: no-store` |
+| App pages | CSP unchanged, no HSTS over plain HTTP, no redirects |
+| `nginx -t` with the new `geo`/`map`/`set_real_ip_from` | successful |
+| Tunnel container network | `tunnel` (internal) at 172.31.250.6, plus `egress`; Nginx at 172.31.250.2, with no internet route |
+| Trusted path (CF-Connecting-IP from 172.31.250.6) | **not exercised end to end**, because no request ever came through the tunnel |
+
+### Quota protection (configuration as deployed)
+- **Per user (rolling 24 h):** 3 uploads and 20 questions, then 429 with `Retry-After`. Covered by tests.
+- **Shared Groq bucket:** one row in Postgres, shared by the API and the worker. It reserves 3,500 tokens/min, 10 requests/day and 30,000 tokens/day for questions; background jobs defer rather than eat that reserve.
+- **Question bounds:** a question waits at most 20 s for quota, then gets 503; the model call times out at 30 s with 1 retry. All of this finishes inside Nginx's 90 s, which is below Cloudflare's 100 s proxy limit.
+- **Size limits:** 50 MB per file (Nginx 52 MB), 1,500 pages.
+- **New:** `ALLOW_SIGNUP=false` closes sign-up (403), so an anonymous visitor can't create accounts to multiply the per-user limits. All 44 pre-existing accounts are on `example.com` or `test.com` test domains: no personal account exists.
+
+### Evaluator demo account (`deploy/create-demo-account.py`)
+- Created `evaluator@example.com`. The generated password is only in `backups/demo-credentials.txt` (gitignored, `chmod 600`).
+- Copied book `329c71be…` → `86fab2d2…`: 861 chunks, 10 messages, file `86fab2d2-….pdf` in the uploads volume. **0 AI calls.** The source is unchanged: users 44 → 45, books 61 → 62.
+- API check on localhost: login 200; library lists *The Varnholt Chronicle* (ready); 100-word summary by `openai/gpt-oss-20b`; 10 messages, 7 with page citations; the source book (another account's) → 404.
+- An accidental sign-up probe I made before sign-up was closed (`x1@example.com`, no books) was deleted right away.
+
+### Real browser (Chrome via Playwright, headless): `deploy/check-demo.py http://localhost:8080`, **17/17**
+- Desktop (1366×900) and mobile (390×844): logged-out `/` redirects to `/login`; the closed sign-up shows its message; demo login; the library shows the book; the book page shows the 100-word summary; past sessions list with `p. N` citations; no horizontal overflow; logout returns to `/login` and `/` stays protected.
+- Every request went to `http://localhost:8080`. One console error, the expected 403 from the closed sign-up.
+- **Bug found and fixed:** on mobile the logout button was icon-only, with no accessible name. It now has `aria-label="Log out"`.
+- **Not run on the public URL** (none was reachable). No question was asked in the browser: the copied history shows real Groq answers instead.
+
+### Tests
+- `pytest`: **113 passed** natively and **113 passed** inside the Linux `test` image (`books_test` database). The new test covers sign-up closed → 403.
+- Ruff (F, E9) clean on `backend/` and `deploy/`; frontend `tsc` and `eslint` clean.
+
+### Backups (2026-12-23T15:04:00Z)
+- `backups/books-pre-phase4-20261223T150400Z.dump`: `pg_restore -l` lists the data of all 10 tables.
+- `backups/uploads-pre-phase4-20261223T150400Z.tar.gz`: 62 entries.
+- Both `chmod 600`, gitignored, on this Mac only.
+- A full restore into a scratch project was **not** repeated in Phase 4. It was verified in Phase 3 with matching row counts.
+
+### Not verified in Phase 4
+- Any request through a public URL: HTTPS, the trusted real-IP path, HSTS on HTTPS, Cloudflare's own headers, behaviour from an outside network or phone.
+- An upload through the public URL.
+- Azure OpenAI and AWS Bedrock (no credentials).
+- linux/amd64 images (arm64 only).
+- Real containerized ingestion with Groq. The 520-page book was summarized by the native worker in Phase 2; the containerized worker has processed real-model embeddings but not a real Groq summary.
+
+## Compliance matrix (against *Coding Assignment 1.pdf*)
+
+| Requirement | Status | Evidence / gap |
+|---|---|---|
+| FastAPI backend | ✅ | `backend/app` |
+| PostgreSQL + pgvector | ✅ | Migrations 001–004; hybrid vector + full-text retrieval |
+| **Azure AI or AWS Bedrock** | ❌ **outstanding** | Azure code path exists and is tested offline; **never called** (no credentials). Bedrock is not implemented. **Groq is the only verified LLM**, a stand-in that does not satisfy this requirement |
+| **At least one Azure service** | ❌ **outstanding** | Nothing runs on Azure. The app runs on a Mac with Docker; Cloudflare is used for networking only and is not an Azure service |
+| Separate frontend, backend, database | ✅ | Separate containers: `frontend`, `api` + `worker`, `db` |
+| RAG / agent workflow, not one-shot | ✅ | Chapter-aware map-reduce summary over retrieved evidence; retrieval-grounded Q&A |
+| 500+ page PDF/DOC books | ✅ PDF (520 pages, real Groq); ✅ legacy `.doc` (LibreOffice); `.docx` not supported | VERIFICATION Phase 2, Day 2 |
+| 100-word summary | ✅ | Exactly 100 words, enforced and verified |
+| Q&A with citations | ✅ | Page citations, validated; "not in the book" when absent |
+| Book history | ✅ | Library and per-book sessions |
+| Session unique per browser window | ✅ | `sessionStorage` session id; verified with two windows |
+| Login (bonus) | ✅ | JWT; bcrypt; ownership checks (404 across accounts) |
+| Observability | ✅ | Request ids end to end, JSON logs, `llm_calls` (tokens, latency), frontend error reports |
+| Correct HTTP codes | ✅ | 201/202/204/401/403/404/409/413/415/422/429/502/503, documented in API.md |
+| Live link | ⚠️ **not available** | Tunnel configured, but Cloudflare did not publish the Quick Tunnel hostname. Even when it works, the link is temporary and depends on this Mac, its internet connection and the tunnel |
+| GitHub repo | ⚠️ | Private repo; Phase 3 and 4 commits are **local, not pushed** |
+| Architecture doc, endpoint docs | ✅ | `docs/ARCHITECTURE.md`, `docs/API.md`, `/api/docs` |
+| Platform coverage | ⚠️ | linux/arm64 images verified; amd64 untested |
+
+**This project is not fully compliant:** the Azure AI/Bedrock and Azure-service requirements are outstanding, and the live link is unverified.
 
 ## Phase 3 (2026-12-23): containerized self-hosted deployment
 

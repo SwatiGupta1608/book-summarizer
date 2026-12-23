@@ -16,7 +16,7 @@ Upload a whole book, even one of 500+ pages, as a PDF or a legacy Word 97–2003
 **Documentation**
 - [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md): components, ingestion, summarization, Q&A, data model, errors, observability
 - [docs/API.md](docs/API.md): every endpoint with its auth, inputs, response shape and status codes
-- [docs/VERIFICATION.md](docs/VERIFICATION.md): how to reproduce the checks, the Day 1–3 results, and what is still pending
+- [docs/VERIFICATION.md](docs/VERIFICATION.md): how to reproduce the checks, results for every phase, what is still pending, and the **compliance matrix**
 - [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md): Docker Compose deployment, backups, rollback, resources, Linux VM
 - [backend/README.md](backend/README.md): backend configuration, supported formats, LibreOffice, Azure setup, tests
 - Live OpenAPI and Swagger UI while the API runs: http://localhost:8000/api/docs
@@ -30,7 +30,9 @@ docker compose up -d --build --wait
 open http://localhost:8080
 docker compose stop                       # stop; all data stays in the volumes
 ```
-Backups, logs, worker restarts, adopting existing data, rollback and moving to a Linux VM are covered in [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md). Never run `docker compose down -v`, which deletes the data volumes.
+Backups, logs, worker restarts, adopting existing data, rollback and moving to a Linux VM are covered in [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md).
+
+**Temporary public demo.** `docker compose --profile tunnel up -d tunnel` exposes Nginx (only Nginx) at a random `https://*.trycloudflare.com` URL through a free Cloudflare Quick Tunnel. Set `ALLOW_SIGNUP=false` and create the evaluator account with `deploy/create-demo-account.py`; credentials are sent separately and never committed. The URL lives only while this machine, its internet connection and the tunnel are up, and it changes on every tunnel restart. It is a demo, not a permanent cloud deployment. See [DEPLOYMENT.md → Public demo URL](docs/DEPLOYMENT.md#public-demo-url-cloudflare-quick-tunnel-temporary). On 2026-12-23 Cloudflare did not publish the hostnames, so the public URL is not yet verified ([VERIFICATION.md → Phase 4](docs/VERIFICATION.md#phase-4-2026-12-23-public-demo-and-submission-readiness)). Never run `docker compose down -v`, which deletes the data volumes.
 
 ## Prerequisites (local development without Docker)
 

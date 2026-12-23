@@ -125,7 +125,7 @@ services:
     depends_on:
       api: { condition: service_healthy }
       frontend: { condition: service_healthy }
-    networks: [edge]
+    networks: [edge, tunnel]
     healthcheck:
       test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8080/api/health"]
       interval: 15s
@@ -134,8 +134,32 @@ services:
     mem_limit: ${NGINX_MEM_LIMIT:-64m}
     logging: *logging
 
+  # Public URL (optional): a free Cloudflare Quick Tunnel to Nginx only.
+  #   docker compose --profile tunnel up -d tunnel
+  #   docker compose logs tunnel | grep -o 'https://[a-z0-9-]*\.trycloudflare\.com'
+  # Outbound connection only: no port is opened on this machine or the router.
+  # Nginx trusts CF-Connecting-IP from this container's fixed address and nothing else.
+  tunnel:
+    image: cloudflare/cloudflared:2026.12.2
+    profiles: [tunnel]
+    command: ["tunnel", "--no-autoupdate", "--url", "http://nginx:8080"]
+    restart: unless-stopped
+    depends_on:
+      nginx: { condition: service_healthy }
+    networks:
+      tunnel: { ipv4_address: 172.31.250.6 }   # top of the /29; Nginx gets a low dynamic address
+      egress: {}                  # outbound to Cloudflare
+    read_only: true
+    mem_limit: ${TUNNEL_MEM_LIMIT:-128m}
+    logging: *logging
+
 networks:
   edge: {}                        # nginx <-> frontend, api
+  tunnel:                         # cloudflared <-> nginx only (no internet for nginx)
+    internal: true
+    ipam:
+      config:
+        - subnet: 172.31.250.0/29
   data: { internal: true }        # db <-> migrate, api, worker (no internet, no host access)
   egress: {}                      # worker's outbound internet
 

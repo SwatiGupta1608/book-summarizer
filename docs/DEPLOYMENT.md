@@ -7,8 +7,11 @@ The whole application runs from the root [`docker-compose.yml`](../docker-compos
 ## Architecture
 
 ```
- browser ──► 127.0.0.1:8080 ──► nginx ──┬── /        ──► frontend  (Next.js standalone, :3000)
-                                        └── /api/    ──► api       (FastAPI/uvicorn, :8000) ──┐
+ visitor ──HTTPS──► Cloudflare edge ──► tunnel (cloudflared, optional) ──┐   outbound connection only
+ browser ──► 127.0.0.1:8080 ────────────────────────────────────────────┤
+                                        nginx ◄─────────────────────────┘
+                                          ├── /        ──► frontend  (Next.js standalone, :3000)
+                                          └── /api/    ──► api       (FastAPI/uvicorn, :8000) ──┐
                                                                                               ├──► db (Postgres 17 + pgvector)
                                             worker (ingestion, LibreOffice, ONNX) ────────────┘
  one-shot: migrate (applies backend/migrations/*.sql, then exits)
@@ -21,9 +24,10 @@ The whole application runs from the root [`docker-compose.yml`](../docker-compos
 | `api` | `book-summarizer-api` (target `api`) | edge, data | – | `uploads`, `models` | unless-stopped | 768 MiB |
 | `worker` | `book-summarizer-worker` (target `worker`) | data, egress | – | `uploads`, `models` | unless-stopped | 1536 MiB |
 | `frontend` | `book-summarizer-frontend` | edge | – | – | unless-stopped | 256 MiB |
-| `nginx` | `nginxinc/nginx-unprivileged:1.28-alpine` | edge | **`${NGINX_BIND:-127.0.0.1}:${NGINX_PORT:-8080}`** | config (read-only) | unless-stopped | 64 MiB |
+| `nginx` | `nginxinc/nginx-unprivileged:1.28-alpine` | edge, tunnel | **`${NGINX_BIND:-127.0.0.1}:${NGINX_PORT:-8080}`** | config (read-only) | unless-stopped | 64 MiB |
+| `tunnel` (profile `tunnel`, optional) | `cloudflare/cloudflared:2026.12.2` | tunnel (fixed 172.31.250.6), egress | – | – | unless-stopped | 128 MiB |
 
-**Networks.** `data` is `internal: true`: Postgres is reachable only from `migrate`, `api` and `worker`, with no internet and no host access. `edge` connects Nginx to the frontend and the API. The worker reaches the AI provider through `egress`.
+**Networks.** `data` is `internal: true`: Postgres is reachable only from `migrate`, `api` and `worker`, with no internet and no host access. `edge` connects Nginx to the frontend and the API. The worker reaches the AI provider through `egress`. `tunnel` (`internal: true`, subnet 172.31.250.0/29) connects only cloudflared and Nginx; cloudflared reaches Cloudflare through `egress`, and Nginx gets no internet route.
 
 **Start order.** `db` (healthy) → `migrate` (exited 0) → `api` + `worker` → `frontend` (healthy) → `nginx` (starts after `api` and `frontend` are healthy).
 
@@ -91,9 +95,12 @@ The restored `schema_migrations` table makes `migrate` a no-op for migrations al
 
 ## Backup and restore
 ```bash
-# Backup (consistent, online). Keep backups/ off the machine as well.
-mkdir -p backups && docker compose exec -T db pg_dump -U books -d books -Fc > backups/books-$(date -u +%Y%m%dT%H%M%SZ).dump
-docker run --rm -v book-summarizer_uploads:/d:ro -v "$PWD/backups":/b alpine tar czf /b/uploads-$(date -u +%Y%m%d).tgz -C /d .
+# Backup (consistent, online). Credentials come from the container's own environment.
+TS=$(date -u +%Y%m%dT%H%M%SZ); mkdir -p backups && chmod 700 backups
+docker compose exec -T db sh -c 'pg_dump -U "$POSTGRES_USER" -d "$POSTGRES_DB" -Fc' > backups/books-$TS.dump
+docker compose run --rm --no-deps -T --entrypoint sh api -c 'tar -C /data/uploads -czf - .' > backups/uploads-$TS.tar.gz
+chmod 600 backups/*-$TS.*
+tar -tzf backups/uploads-$TS.tar.gz | wc -l      # number of entries
 
 # Check a dump without restoring it
 docker compose exec -T db pg_restore -l < backups/books-<ts>.dump | head
@@ -101,6 +108,19 @@ docker compose exec -T db pg_restore -l < backups/books-<ts>.dump | head
 # Restore into a FRESH deployment (empty volumes)
 deploy/adopt-local-data.sh backups/books-<ts>.dump <folder-with-uploads> <folder-with-models>
 ```
+**What each piece needs for a full recovery:**
+
+| Piece | Where | Backed up by | Notes |
+|---|---|---|---|
+| Database (users, books, chunks + embeddings, history, quota) | volume `pgdata` | `pg_dump -Fc` above | Restore with `deploy/adopt-local-data.sh` into empty volumes |
+| Uploaded files | volume `uploads` | uploads tarball above | Needed for re-indexing; Q&A and summaries work from the database alone |
+| Embedding model cache | volume `models` | nothing (re-downloadable) | About 67 MB; downloaded again from Hugging Face on first use |
+| Configuration | root `.env` (secrets) | **not** in `backups/` | Keep a copy in a password manager. Without the same `JWT_SECRET`, existing logins expire; nothing else depends on it |
+
+**Verify a restore** without touching the live stack: start a second project (`docker compose -p bs-restore --env-file <copy-of-.env-with-NGINX_PORT=18081> up -d db`), run `deploy/adopt-local-data.sh` with `COMPOSE_PROJECT_NAME=bs-restore`, and compare the row counts it prints with `select count(*)` on the live database. Remove nothing until the copy is verified.
+
+**Off-machine copies.** `backups/` lives on this Mac only. Copy it to an encrypted external disk or a storage service of your choosing; it contains password hashes and uploaded books, so keep it encrypted and private.
+
 Restoring over a database that has data is deliberately not scripted. To start over, create a new project or volume name; don't delete the old one until the new one is verified.
 
 ## Rollback to the pre-container setup
@@ -128,14 +148,68 @@ Docker Desktop VM: 8 CPUs, 5.8 GiB. Measurements are from `docker stats` on 2026
 - **Disk:** images are 695 MB (api), 1.2 GB (worker, mostly LibreOffice) and 400 MB (frontend). The api and migrate services share one image. Data is 137 MB (pgdata), 67 MB (models) and 4 MB (uploads).
 - **Don't run** the native API, worker or frontend at the same time: they would use a separate database and duplicate the memory use.
 
-## Moving to a self-managed Linux VM (Phase 4 preparation)
+## Moving to a self-managed Linux VM (permanent deployment)
 1. A VM with 2 vCPUs, **4 GB RAM** (measured peak of about 1 GiB, plus the OS and headroom) and 20 GB of disk; Ubuntu 24.04 LTS or Debian 12. arm64 and amd64 both work with the same Dockerfiles.
 2. Install Docker Engine and the compose plugin. Then `git clone`, `cp .env.example .env`, set the secrets, and set `PUBLIC_ORIGIN=https://<your-hostname>`.
 3. Bring over the data: copy the latest dump and an uploads tarball, then run `deploy/adopt-local-data.sh <dump> <uploads-dir> <models-dir>` before the first `up`.
-4. Keep `NGINX_BIND=127.0.0.1` when a tunnel (cloudflared) runs on the same host. Use `0.0.0.0` only behind a firewall and a TLS-terminating proxy.
-5. **Behind a tunnel or proxy:** uncomment `set_real_ip_from` and `real_ip_header CF-Connecting-IP` in `deploy/nginx/default.conf`, so rate limits apply per visitor instead of per tunnel.
-6. Add HSTS once HTTPS is in front: `add_header Strict-Transport-Security "max-age=31536000" always;`.
-7. Schedule a `pg_dump` cron job and copy the dumps off the VM.
+4. Keep `NGINX_BIND=127.0.0.1`. Publish through the `tunnel` service (below), or through a TLS-terminating proxy on the same host. Use `0.0.0.0` only behind a firewall.
+5. For a permanent URL, replace the Quick Tunnel with a named Cloudflare Tunnel (free Cloudflare account plus a domain on Cloudflare) or with Caddy/Let's Encrypt on a VM with a public IP. Real-IP trust, HSTS and `no-store` already work for traffic arriving from the `tunnel` container; for a different proxy, change `set_real_ip_from` and the `geo` block in `deploy/nginx/default.conf` to that proxy's address only.
+6. Schedule a `pg_dump` cron job and copy the dumps off the VM.
+
+## Public demo URL (Cloudflare Quick Tunnel, temporary)
+
+**What it is.** A free, account-less Cloudflare Quick Tunnel. The `tunnel` container opens an *outbound* connection to Cloudflare and forwards `https://<random>.trycloudflare.com` to Nginx, the same single entry point as `127.0.0.1:8080`. No port is opened on this Mac or the router, and no individual service is exposed. **This is a temporary demo, not a permanent cloud deployment:** the URL works only while this Mac is awake, online, and running Docker Desktop and the tunnel, and **the hostname changes every time the tunnel restarts**. Cloudflare documents Quick Tunnels as having no uptime guarantee, a limit of 200 in-flight requests, and no Server-Sent Events (this app uses none).
+
+**Start.**
+```bash
+# 1. Close sign-up so only operator-created accounts can log in (root .env)
+#    ALLOW_SIGNUP=false
+# 2. Start the tunnel and read its URL
+docker compose --profile tunnel up -d tunnel
+docker compose logs tunnel | grep -o 'https://[a-z0-9-]*\.trycloudflare\.com' | tail -1
+# 3. Put the URL in PUBLIC_ORIGIN (root .env, never in source), then apply it
+#    PUBLIC_ORIGIN=https://<random>.trycloudflare.com,http://localhost:8080
+docker compose up -d api worker
+# 4. Check from outside, without asking questions (0 AI calls)
+curl -sI https://<random>.trycloudflare.com/api/health
+uv run --no-project --with playwright python deploy/check-demo.py https://<random>.trycloudflare.com backups/demo-credentials.txt
+```
+The frontend calls the relative `/api`, so it needs no rebuild when the hostname changes. `PUBLIC_ORIGIN` only adds CORS origins, and same-origin requests don't need CORS.
+
+**Security of the tunnel path.**
+- **Real client IP.** Nginx trusts `CF-Connecting-IP` from **one peer only**: the cloudflared container at its fixed address 172.31.250.6 (`set_real_ip_from`, `real_ip_recursive off`). Requests from any other peer, including local browsers through the published port (they arrive as the Docker gateway), keep their TCP address; any `CF-Connecting-IP` or `X-Forwarded-For` they send is ignored. Nginx then *replaces* `X-Forwarded-For` before the API sees it. Per-IP rate limits therefore apply per visitor for tunnel traffic. If a visitor's request somehow arrived without `CF-Connecting-IP`, all such requests would share the tunnel's single address: stricter, never looser.
+- **Assumption.** We rely on Cloudflare's edge setting `CF-Connecting-IP` itself for tunnel traffic. Cloudflare's header documentation describes the header but does not explicitly promise to overwrite a client-supplied value. Nobody can reach Nginx except through the tunnel or from this Mac, and the per-user daily limits (keyed by account, not IP) and the shared Groq budget don't depend on IPs at all.
+- **HTTPS headers.** `X-Forwarded-Proto` is trusted only from the tunnel. HSTS (`max-age=86400`, no `includeSubDomains`, no preload) is sent only on HTTPS responses, never over plain-HTTP localhost, so there is no redirect loop. Nginx never redirects between schemes.
+- **Caching.** Every `/api/` response carries `Cache-Control: no-store`, so the library, summaries and answers are never cached by Cloudflare or the browser.
+- **Accounts.** With `ALLOW_SIGNUP=false`, sign-up returns 403 and only accounts made with `deploy/create-demo-account.py` can log in. Authentication is unchanged everywhere else.
+
+**Fallback: host-run connector.** `cloudflared tunnel --url http://127.0.0.1:8080` also works. But tunnel traffic then arrives at Nginx as the Docker gateway, like every local client, so Nginx can't tell it apart and does **not** trust its `CF-Connecting-IP`: every visitor shares one rate-limit key, and HSTS is not sent. Prefer the compose service.
+
+## Evaluator demo account
+```bash
+umask 077
+docker compose exec -T api python - --email evaluator@example.com \
+    --copy-book <ready-book-uuid> --copy-history < deploy/create-demo-account.py > backups/demo-credentials.txt
+```
+- Creates one account with a generated password, written only to stdout (here, a gitignored `chmod 600` file). Send it to the evaluator over a private channel; never commit it.
+- `--copy-book` makes an **explicit copy** of an already-processed book: a new book id owned by the new account, the uploaded file copied to a new name, all chunks with their embeddings, the summary and its model name, and a `done` job. **No AI calls.** `--copy-history` also copies that book's Q&A messages. The source account and book are untouched.
+- It refuses if the email already exists, and rolls back (including the copied file) on any error.
+- Copied messages keep their original timestamps, so for 24 hours after they were first asked they count toward the account's rolling `MAX_QUESTIONS_PER_USER_PER_DAY`.
+
+## Keeping the demo available (macOS)
+- **Docker Desktop** must stay running. Containers restart on their own (`restart: unless-stopped`), and that includes the tunnel, but **a restarted tunnel gets a new hostname**: read it from the logs again, update `PUBLIC_ORIGIN`, and send the new URL.
+- **Sleep.** Keep the Mac awake for the evaluation window without changing system settings: `caffeinate -dimsu` in a terminal, or `caffeinate -dimsu -t 28800 &` for 8 hours. Stop it with Ctrl-C or `kill <pid>`. Keep the lid open and the charger connected.
+- **Monitor.** `docker compose ps`; `docker compose logs --since 10m tunnel nginx`; `curl -s https://<host>/api/health`. On Cloudflare error 1033 or 530, or if the hostname doesn't resolve, restart the tunnel (`docker compose --profile tunnel restart tunnel`) and use the new URL.
+- **Recovery after a reboot.** Start Docker Desktop; the stack comes back by itself. Then `docker compose --profile tunnel up -d tunnel`, take the new URL, and update `PUBLIC_ORIGIN`.
+
+## After the evaluation (shutdown)
+```bash
+docker compose --profile tunnel stop tunnel      # the public URL stops working immediately
+# in the root .env: PUBLIC_ORIGIN=http://localhost:8080 (ALLOW_SIGNUP as you prefer)
+docker compose up -d api worker
+# stop caffeinate (Ctrl-C or kill <pid>); optionally `docker compose stop` for the whole stack
+```
+Data stays in the volumes. To remove the evaluator account later, delete the user row (its books, chunks and messages cascade), then delete its upload file from the `uploads` volume. Take a backup first.
 
 ## Troubleshooting
 | Symptom | Check |
@@ -149,5 +223,7 @@ Docker Desktop VM: 8 CPUs, 5.8 GiB. Measurements are from `docker stats` on 2026
 | 429 with no JSON body | The Nginx rate limit (too many logins, uploads or questions per minute from one IP) |
 | 503 "The AI service is busy" | The shared Groq per-minute budget; questions wait at most 20 s |
 | Book stays "Waiting for the AI service's daily quota" | Expected on the free tier; it resumes on its own. Check with `docker compose exec api python -m app.plan …` |
+| Tunnel URL: "could not resolve host", or Cloudflare 530 / error 1033 | The Quick Tunnel's hostname was not published or the tunnel stopped. `docker compose logs tunnel`, then `docker compose --profile tunnel restart tunnel` and use the new URL. Seen on 2026-12-23: the connector registered, but Cloudflare's DNS returned NXDOMAIN for three hostnames in a row |
+| Sign-up says "Sign-up is closed on this demo" | `ALLOW_SIGNUP=false` in the root `.env` (intended for the public demo) |
 | Edited `deploy/nginx/default.conf` | `docker compose exec nginx nginx -t && docker compose exec nginx nginx -s reload` |
 | Disk filling up | Logs rotate (10 MB × 5 per service). Check `docker system df`, and remove unused old images with `docker image prune` |

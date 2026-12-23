@@ -36,6 +36,9 @@ class Settings(BaseSettings):
     # --- auth ---
     jwt_secret: str = Field(min_length=32)
     jwt_expire_minutes: int = 60 * 24
+    # False on a public demo: only accounts created by an operator can log in
+    # (deploy/create-demo-account.py). Login and every other route are unchanged.
+    allow_signup: bool = True
 
     # --- web ---
     cors_origins: str = "http://localhost:3000"  # comma-separated

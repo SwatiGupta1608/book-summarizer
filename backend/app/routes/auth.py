@@ -3,6 +3,7 @@ from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
+from ..config import get_settings
 from ..db import get_db
 from ..models import User
 from ..schemas import AuthResponse, Credentials
@@ -13,6 +14,8 @@ router = APIRouter(prefix="/auth", tags=["auth"])
 
 @router.post("/signup", response_model=AuthResponse, status_code=status.HTTP_201_CREATED)
 def signup(body: Credentials, db: Session = Depends(get_db)):
+    if not get_settings().allow_signup:
+        raise HTTPException(status.HTTP_403_FORBIDDEN, "Sign-up is closed on this demo. Please log in with the account you were given.")
     email = body.email.lower()
     if db.scalar(select(User).where(User.email == email)):
         raise HTTPException(status.HTTP_409_CONFLICT, "Email already registered")

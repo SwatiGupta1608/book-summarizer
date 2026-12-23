@@ -131,6 +131,7 @@ This is a deterministic stand-in, so the database, worker, API and UI can run wi
 | `SUMMARY_EVIDENCE_WORDS` / `SUMMARY_MIN_SECTION_EVIDENCE_WORDS` | 18000 / 400 | Hybrid: excerpt words sent per book, and the minimum per section |
 | `MAX_UPLOADS_PER_USER_PER_DAY` / `MAX_QUESTIONS_PER_USER_PER_DAY` | 10 / 100 (Docker `.env.example`: 3 / 20) | Per-user rolling 24 h limits to protect the free AI quota; 429 with `Retry-After`. 0 = unlimited |
 | `MAX_BOOK_PAGES` | 1500 | Longer documents fail with a clear message (the verified 520-page book fits) |
+| `ALLOW_SIGNUP` | true | `false` closes sign-up (403) on a public demo; accounts are then created with `deploy/create-demo-account.py` |
 | `EMBEDDING_THREADS` | 0 (all cores) | ONNX Runtime threads for local embeddings (Docker: api 2, worker 4) |
 | `SOFFICE_PATH` / `DOC_CONVERT_TIMEOUT_SECONDS` | auto / 180 | LibreOffice binary and conversion timeout |
 | `WORKER_POLL_SECONDS` | 2 | Queue polling interval |
