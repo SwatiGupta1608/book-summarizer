@@ -6,7 +6,7 @@ import { useCallback, useEffect, useState } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { deleteBook, getToken, listBooks, logError, uploadBook } from "@/lib/api";
-import type { Book } from "@/lib/types";
+import { isTestSummary, progressText, type Book } from "@/lib/types";
 import { Alert, BookCover, Icon, icons, Spinner, StatusBadge, timeAgo } from "./components/ui";
 
 const ALLOWED = /\.(pdf|doc)$/i; // PDF and legacy Word 97-2003 .doc (not .docx)
@@ -34,10 +34,14 @@ function BookCard({ book, onDelete }: { book: Book; onDelete: (b: Book) => void 
           <span>· {timeAgo(book.created_at)}</span>
         </div>
         {book.status === "ready" && book.summary && (
-          <p className="mt-2 line-clamp-2 text-sm text-stone-600">{book.summary}</p>
+          <p className="mt-2 line-clamp-2 text-sm text-stone-600">
+            {isTestSummary(book) && <span className="mr-1 font-medium text-amber-700">[Offline test summary]</span>}
+            {book.summary}
+          </p>
         )}
         {book.status === "processing" && (
           <div className="mt-3 space-y-1.5">
+            {progressText(book.progress) && <p className="text-xs text-stone-500">{progressText(book.progress)}</p>}
             <div className="h-2 w-full animate-pulse rounded bg-stone-100" />
             <div className="h-2 w-2/3 animate-pulse rounded bg-stone-100" />
           </div>

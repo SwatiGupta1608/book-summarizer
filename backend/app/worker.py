@@ -15,8 +15,9 @@ import time
 
 from .config import get_settings
 from .logging_setup import job_id_var, setup_logging
+from .services.ai import get_chat_provider, get_embedder
 from .services.doc_convert import find_soffice
-from .services.ingestion import claim_next_job, run_job
+from .services.ingestion import claim_next_job, new_worker_id, run_job
 
 log = logging.getLogger("worker")
 _stop = False
@@ -34,14 +35,18 @@ def main(once: bool = False) -> None:
     signal.signal(signal.SIGTERM, _request_stop)
     signal.signal(signal.SIGINT, _request_stop)
     soffice = find_soffice()
-    log.info("worker started", extra={"ai_provider": s.ai_provider, "upload_dir": str(s.upload_dir),
-                                      "doc_converter": soffice or "MISSING"})
+    chat, embedder = get_chat_provider(), get_embedder()
+    worker_id = new_worker_id()  # lease owner name for the jobs this process runs
+    log.info("worker started", extra={"worker_id": worker_id, "ai_provider": s.ai_provider,
+                                      "summary_strategy": s.effective_summary_strategy, "chat_model": chat.chat_model,
+                                      "embedding_model": embedder.embed_model, "embedding_dim": embedder.embedding_dim,
+                                      "upload_dir": str(s.upload_dir), "doc_converter": soffice or "MISSING"})
     if not soffice:
         log.error("LibreOffice (soffice) not found: .doc uploads will fail until it is installed")
 
     while not _stop:
         try:
-            job = claim_next_job()
+            job = claim_next_job(worker_id)
         except Exception:
             log.exception("could not claim a job (database down?)")
             time.sleep(s.worker_poll_seconds * 5)

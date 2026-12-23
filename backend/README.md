@@ -1,6 +1,6 @@
 # Book Summarizer — Backend
 
-FastAPI, PostgreSQL with pgvector, and Azure OpenAI. You upload a book (PDF, or a legacy Word 97–2003 `.doc`) and get a summary of exactly 100 words. You can then ask questions about the book and get answers that cite page numbers.
+FastAPI, PostgreSQL with pgvector, and Azure OpenAI, or Groq with a local embedding model as a temporary real-LLM alternative. You upload a book (PDF, or a legacy Word 97–2003 `.doc`) and get a summary of exactly 100 words. You can then ask questions about the book and get answers that cite page numbers.
 
 The frontend lives in `../frontend` (Next.js). It is a separate app that calls this API.
 
@@ -85,12 +85,23 @@ Create an Azure OpenAI resource (in Azure AI Foundry) with two **deployments**:
 
 Put the endpoint, the key and the two *deployment names* in `.env`. The key is only read on the server; the browser never sees it.
 
+### `AI_PROVIDER=groq` (temporary real-LLM alternative)
+- **Chat:** Groq's OpenAI-compatible API, model `GROQ_CHAT_MODEL` (default `openai/gpt-oss-20b`).
+- **Embeddings:** Groq has no embedding models, so a pretrained local model is used: `LOCAL_EMBEDDING_MODEL` (default `BAAI/bge-small-en-v1.5`, 384 dimensions), run with fastembed on ONNX Runtime. It needs no API key, is downloaded once (about 64 MB) into `EMBEDDING_CACHE_DIR`, and loads from the cache in under a second (0.1–0.6 s measured).
+- **Free-tier limits** as measured from Groq's response headers on this account: **100 requests per day** and **8,000 tokens per minute** per model. The tokens-per-day limit isn't reported in the headers, so `GROQ_TPD` defaults to 200,000; check your console.
+  - The app paces requests to stay under the per-minute limit.
+  - It refuses a book whose summary can't fit in the remaining daily quota, before spending anything.
+  - It reports an exhausted daily quota as such, rather than retrying.
+- **Check:** `.venv/bin/python -m app.groq_check`. It uses 1 request.
+- **Status:** this is not the assignment's required Azure/Bedrock integration. Azure remains implemented but unverified.
+
 ### `AI_PROVIDER=fake` (offline development only)
 This is a deterministic stand-in, so the database, worker, API and UI can run without credentials.
 - **Embeddings** are a hashed bag of content words: common stopwords are dropped and repeated words count less. Retrieval really works, but by matching words, not meaning.
 - **"Summaries"** are built mechanically from the text and labelled `[Offline fake …]`. **The fake provider does not summarize.**
 - **"Answers"** quote the pair of consecutive sentences, from the retrieved excerpts, that shares the most content words with the question, and cite that excerpt's page range. If the best pair shares fewer than two words with the question, the answer is "not enough information".
 - The API logs a warning at startup whenever it is active.
+- It is **never** used as a fallback: if `azure` or `groq` is selected and fails, requests fail with an error.
 
 ## Configuration (`backend/.env`)
 
@@ -102,30 +113,48 @@ This is a deterministic stand-in, so the database, worker, API and UI can run wi
 | `CORS_ORIGINS` | `http://localhost:3000` | Comma-separated frontend origins |
 | `UPLOAD_DIR` | `data/uploads` | Shared by the API and worker; relative paths resolve against `backend/` |
 | `MAX_UPLOAD_MB` | 50 | Upload limit, for both formats |
-| `AI_PROVIDER` | `azure` | `azure` or `fake` (offline) |
+| `AI_PROVIDER` | `azure` | `azure`, `groq` (temporary free-tier stand-in) or `fake` (offline) |
 | `AZURE_OPENAI_ENDPOINT`, `AZURE_OPENAI_API_KEY` | – | Required for `azure`. Placeholders such as `<...>` count as missing |
 | `AZURE_OPENAI_CHAT_DEPLOYMENT`, `AZURE_OPENAI_EMBEDDING_DEPLOYMENT` | – | **Deployment** names, not model names |
 | `AZURE_OPENAI_API_VERSION` | `2024-10-21` | |
 | `AZURE_OPENAI_MAX_RETRIES` / `AZURE_OPENAI_TIMEOUT_SECONDS` | 6 / 120 | SDK retries for 429/5xx (honouring `Retry-After`) and the per-request timeout |
-| `SUMMARY_MAX_INPUT_TOKENS` | 12000 | Prompt budget for each summarization call |
+| `GROQ_API_KEY` | – | Required for `groq`. Placeholders count as missing |
+| `GROQ_BASE_URL` / `GROQ_CHAT_MODEL` | Groq OpenAI-compatible endpoint / `openai/gpt-oss-20b` | |
+| `GROQ_REASONING_EFFORT` / `GROQ_REASONING_TOKENS` | `low` / 512 | `gpt-oss` only: reasoning effort, and the extra completion budget for hidden reasoning (4× for the exact-100-word calls) |
+| `GROQ_MAX_RETRIES` / `GROQ_TIMEOUT_SECONDS` | 3 / 60 | SDK retries and timeout |
+| `GROQ_RPM` / `GROQ_TPM` / `GROQ_RPD` / `GROQ_TPD` | 30 / 8000 / 100 / 200000 | Free-tier limits used for pacing and the daily-quota check |
+| `GROQ_MAX_INPUT_TOKENS` | 6000 | Prompt budget per call with Groq. Must leave room under `GROQ_TPM` |
+| `LOCAL_EMBEDDING_MODEL` / `EMBEDDING_CACHE_DIR` | `BAAI/bge-small-en-v1.5` / `data/models` | Local embedding model for `groq`, and where it is cached |
+| `SUMMARY_MAX_INPUT_TOKENS` | 12000 | Prompt budget for each summarization call (with Groq, the lower of this and `GROQ_MAX_INPUT_TOKENS`) |
+| `SUMMARY_STRATEGY` | `auto` | `hybrid` (summarize selected evidence; ~15–20 requests per 500-page book), `full` (every word; ~70 requests) or `auto` (hybrid with Groq, full otherwise) |
+| `SUMMARY_MAX_SECTIONS` / `SUMMARY_MIN_SECTION_WORDS` | 12 / 3000 | Hybrid: at most this many sections (one request each); short books get fewer |
+| `SUMMARY_EVIDENCE_WORDS` / `SUMMARY_MIN_SECTION_EVIDENCE_WORDS` | 18000 / 400 | Hybrid: excerpt words sent per book, and the minimum per section |
 | `SOFFICE_PATH` / `DOC_CONVERT_TIMEOUT_SECONDS` | auto / 180 | LibreOffice binary and conversion timeout |
-| `WORKER_POLL_SECONDS` / `JOB_STALE_MINUTES` | 2 / 15 | Queue polling interval; when to reclaim a crashed job |
+| `WORKER_POLL_SECONDS` | 2 | Queue polling interval |
+| `JOB_HEARTBEAT_SECONDS` / `JOB_LEASE_SECONDS` | 20 / 90 | Lease renewal interval; a job whose heartbeat is older than the lease is taken over by another worker and resumed from its checkpoints |
+| `JOB_MAX_DEFERRALS` | 12 | Times a job may be postponed for AI quota (not counted as failed attempts) |
+| `QUOTA_INTERACTIVE_RESERVE_TOKENS` / `_REQUESTS` / `_DAY_TOKENS` | 3500 / 10 / 30000 | Groq quota that book processing leaves free for questions (per minute / per day / per day) |
+| `QUOTA_MAX_WAIT_INTERACTIVE_SECONDS` / `QUOTA_MAX_WAIT_BACKGROUND_SECONDS` | 30 / 300 | Longest wait for quota: a question then gets 503; a book is postponed |
+| `JOB_STALE_MINUTES` | 15 | Unused since migration 003 (replaced by the lease); still accepted |
 | `LOG_LEVEL` | `INFO` | |
 
-With `AI_PROVIDER=azure` and a required value missing, the API and worker refuse to start and name the missing variables, never their values. Check the deployments with `.venv/bin/python -m app.azure_check`.
+With `AI_PROVIDER=azure` or `groq` and a required value missing, the API and worker refuse to start and name the missing variables, never their values. Check with `.venv/bin/python -m app.azure_check` or `app.groq_check`.
 
 ## Code map
 | Path | What it does |
 |---|---|
 | `app/main.py` | App setup, CORS, request ID and access-log middleware, error handlers |
 | `app/routes/` | `auth.py`, `books.py` (library, upload, delete, ask, messages), `system.py` (health, logs) |
-| `app/services/` | `documents.py` (document to pages to chunks), `doc_convert.py` (the `.doc` checks and LibreOffice conversion), `ai.py` (the only code that calls a model, and records each call), `summarize.py`, `qa.py`, `ingestion.py` (one job), `storage.py` |
+| `app/services/` | `documents.py` (document to pages to chunks), `doc_convert.py` (the `.doc` checks and LibreOffice conversion), `ai.py` (the only code that calls a model, and records each call), `quota.py` (shared Postgres token buckets for Groq), `errors.py`, `evidence.py` (hybrid: sections and evidence selection, no model calls), `summarize.py`, `checkpoints.py` (resumable job state, cached chat answers), `qa.py`, `ingestion.py` (one job: staged, leased, resumable), `storage.py` |
 | `app/worker.py` | The job loop (`--once` to process the queue and exit) |
 | `app/models.py`, `migrations/*.sql`, `app/migrate.py` | Schema. The SQL files are the source of truth. |
 | `scripts/make_long_pdf.py`, `scripts/make_test_doc.sh` | Generate the test documents: a 520-page PDF and a genuine `.doc` |
 | `app/azure_check.py` | Azure smoke test: one embedding call and one chat call. Prints names and counts only |
+| `app/groq_check.py` | Groq + local-embedding smoke test: key, model availability, one chat call, embedding size and semantic sanity |
+| `app/reindex.py` | Reports each book's embedding model and who wrote its summary (flags offline test summaries); re-embeds (`--apply`, `--book`) or explicitly queues a full re-run (`--book <id> --resummarize`, uses AI quota) |
+| `app/plan.py` | Dry run for a document: worst-case requests/tokens for both strategies against the remaining daily quota; `--evidence` also shows the selected sections (no chat calls) |
 | `scripts/e2e_check.py` | End-to-end check against the running API and worker, for any provider (see [VERIFICATION](../docs/VERIFICATION.md)) |
-| `tests/` | Unit and regression tests: chunking, the 100-word loop, `.doc` handling, the long-input budget. `tests/fixtures/harbor-almanac.doc` is a genuine Word 97 file. |
+| `tests/` | Unit and regression tests: chunking, the 100-word loop, `.doc` handling, the long-input budget, Groq/embeddings, and Phase 2 (`test_phase2.py`: evidence, budgets, shared quota, checkpoints, leases, deferral). DB tests skip when Postgres is down. `tests/fixtures/harbor-almanac.doc` is a genuine Word 97 file. |
 
 ## More documentation
 - [Architecture](../docs/ARCHITECTURE.md): pipeline, queue, data model, error mapping, observability

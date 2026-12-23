@@ -16,7 +16,7 @@ from ..security import current_user
 from ..services import storage
 from ..services.doc_convert import check_word_container
 from ..services.documents import UnreadableDocument
-from ..services.qa import answer_question
+from ..services.qa import IncompatibleEmbeddings, answer_question
 
 log = logging.getLogger("books")
 SUPPORTED_SUFFIXES = {".pdf", ".doc"}  # legacy Word 97-2003 .doc; .docx is not supported yet
@@ -133,8 +133,12 @@ def ask(book_id: str, body: AskIn, db: Session = Depends(get_db), user: User = D
     if book.status == "failed":
         raise HTTPException(status.HTTP_409_CONFLICT, "This book failed to process, so it can't be queried.")
 
-    converted = book.file_path.lower().endswith(".doc")  # page numbers come from a PDF conversion
-    answer = answer_question(db, book.id, book.title, body.question, converted_pages=converted)
+    try:
+        answer = answer_question(db, book, body.question)
+    except IncompatibleEmbeddings:
+        raise HTTPException(status.HTTP_409_CONFLICT,
+                            "This book was indexed with a different AI configuration and must be re-indexed "
+                            "before it can be queried. Ask the administrator to run: python -m app.reindex")
     msg = Message(book_id=book.id, user_id=user.id, session_id=body.session_id, question=body.question, answer=answer)
     db.add(msg)
     db.commit()

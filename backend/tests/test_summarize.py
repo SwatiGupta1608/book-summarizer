@@ -44,3 +44,28 @@ def test_section_size_is_capped_for_long_books():
     sections = build_sections(pages)
     assert max(len(s[2].split()) for s in sections) <= summarize.max_payload_words()
     assert sections[0][0] == 1 and sections[-1][1] == 600
+
+
+class FlakyAI(ScriptedAI):
+    """Like ScriptedAI, but an Exception in the script is raised instead of returned."""
+
+    def chat(self, messages, purpose, **kw):
+        item = super().chat(messages, purpose, **kw)
+        if isinstance(item, Exception):
+            raise item
+        return item
+
+
+def test_a_failed_fix_attempt_uses_one_attempt_not_the_whole_job():
+    # Phase 1 (Groq): an empty reasoning-model reply on a fix must not restart the book.
+    from app.services.ai import AIServiceError
+    ai = FlakyAI([words(120), AIServiceError("empty answer", retryable=True), words(100)])
+    assert len(summarize_to_100_words(ai, "T", ["s"]).split()) == 100
+    assert ai.purposes == ["book_summary", "book_summary_fix", "book_summary_fix"]
+
+
+def test_quota_or_config_errors_in_a_fix_still_stop_the_job():
+    from app.services.ai import AIServiceError
+    ai = FlakyAI([words(120), AIServiceError("daily quota used up", retryable=False)])
+    with pytest.raises(AIServiceError):
+        summarize_to_100_words(ai, "T", ["s"])

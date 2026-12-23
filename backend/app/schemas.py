@@ -26,6 +26,14 @@ class AuthResponse(BaseModel):
 
 
 # ---------- books ----------
+class Progress(BaseModel):
+    """Where a processing book is: stage name, a short message, optional done/total."""
+    stage: str
+    message: str
+    done: int | None = None
+    total: int | None = None
+
+
 class BookOut(BaseModel):
     model_config = ConfigDict(from_attributes=True)  # build from ORM objects
 
@@ -35,6 +43,10 @@ class BookOut(BaseModel):
     summary: str | None
     error: str | None
     created_at: datetime
+    progress: Progress | None = None
+    # Which chat model wrote the summary. "fake-chat" = offline test stand-in
+    # (not a real summary); null for books summarized before this was recorded.
+    summary_model: str | None = None
 
 
 # ---------- Q&A ----------

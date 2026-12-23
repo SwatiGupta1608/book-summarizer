@@ -1,7 +1,12 @@
 """Grounded Q&A (retrieval-augmented generation) over ONE book.
 
 1. embed the question
-2. retrieve the closest chunks with pgvector, filtered to this book only
+2. retrieve chunks of this book only, by HYBRID search:
+     - semantic: pgvector cosine distance to the question's embedding
+     - lexical:  PostgreSQL full-text search on the question's words
+   fused with Reciprocal Rank Fusion (score = sum of 1/(60 + rank)). Small
+   embedding models are weak on rare proper nouns ("Doran Pell", "Ninefold
+   Lock"); full-text search is exact on them, and the vectors cover paraphrase.
 3. answer from those excerpts only, citing pages as [p. N]
 """
 
@@ -9,14 +14,23 @@ import logging
 import re
 import uuid
 
-from sqlalchemy import select
+from sqlalchemy import select, text
 from sqlalchemy.orm import Session
 
-from ..models import Chunk
+from ..models import Book, Chunk
 from .ai import AI
 
 log = logging.getLogger("qa")
 TOP_K = 6
+CANDIDATES = 30   # per retriever, before fusion
+RRF_K = 60        # standard Reciprocal Rank Fusion constant
+_QUERY_WORD = re.compile(r"[A-Za-z0-9]+")
+# Uses the expression index from migration 004 (same expression, so it matches).
+_LEXICAL = text("""
+    SELECT idx FROM chunks
+     WHERE book_id = :book AND to_tsvector('english', text) @@ to_tsquery('english', :q)
+     ORDER BY ts_rank_cd(to_tsvector('english', text), to_tsquery('english', :q)) DESC, idx
+     LIMIT :n""")
 # [p. 12]  [p. 3-4]  [pp. 3-4]  [converted p. 7]  [page 12] (case-insensitive)
 CITATION = re.compile(r"\[(converted\s+)?(?:pp?\.|pages?)\s*(\d+)(?:\s*[-–]\s*(\d+))?\]", re.IGNORECASE)
 INSUFFICIENT = "The book doesn't provide enough information to answer that."
@@ -30,16 +44,52 @@ SYSTEM = (
 )
 
 
-def retrieve(db: Session, book_id: uuid.UUID, query_vec: list[float], k: int = TOP_K) -> list[Chunk]:
-    # `<=>` (cosine distance) under the hood. The WHERE clause is what keeps
-    # retrieval inside the authorized book.
-    stmt = (
-        select(Chunk)
-        .where(Chunk.book_id == book_id)
-        .order_by(Chunk.embedding.cosine_distance(query_vec))
-        .limit(k)
-    )
-    return list(db.scalars(stmt))
+class IncompatibleEmbeddings(Exception):
+    """The book was indexed with a different embedding model than the active one."""
+
+
+def check_compatible(book: Book, ai: AI) -> None:
+    """Vectors from different models (or sizes) must never be compared: a query
+    embedded with model A is meaningless against chunks embedded with model B."""
+    e = ai.embedder
+    if book.embedding_model != e.embed_model or book.embedding_dim != e.embedding_dim:
+        log.warning("book indexed with a different embedding model", extra={
+            "book_id": str(book.id), "book_model": book.embedding_model, "book_dim": book.embedding_dim,
+            "active_model": e.embed_model, "active_dim": e.embedding_dim})
+        raise IncompatibleEmbeddings(book.embedding_model)
+
+
+def lexical_query(question: str) -> str | None:
+    """OR of the question's words for to_tsquery ('english' drops stopwords and stems).
+    Only letters and digits get through, so the tsquery syntax can't be injected."""
+    words = list(dict.fromkeys(w.lower() for w in _QUERY_WORD.findall(question)))[:32]
+    return " | ".join(words) or None
+
+
+def retrieve(db: Session, book_id: uuid.UUID, query_vec: list[float], k: int = TOP_K,
+             query_text: str | None = None) -> list[Chunk]:
+    """Top-k chunks of ONE book (the WHERE clauses keep retrieval inside the
+    authorized book). Vector search only, or hybrid when `query_text` is given."""
+    by_vector = select(Chunk).where(Chunk.book_id == book_id).order_by(Chunk.embedding.cosine_distance(query_vec))
+    q = lexical_query(query_text) if query_text else None
+    if not q:
+        return list(db.scalars(by_vector.limit(k)))
+    vec = list(db.scalars(by_vector.limit(CANDIDATES)))
+    lex = list(db.execute(_LEXICAL, {"book": book_id, "q": q, "n": CANDIDATES}).scalars())
+    score: dict[int, float] = {}
+    for rank, c in enumerate(vec):
+        score[c.idx] = score.get(c.idx, 0.0) + 1 / (RRF_K + rank)
+    for rank, idx in enumerate(lex):
+        score[idx] = score.get(idx, 0.0) + 1 / (RRF_K + rank)
+    top = sorted(score, key=lambda i: (-score[i], i))[:k]
+    by_idx = {c.idx: c for c in vec}
+    missing = [i for i in top if i not in by_idx]
+    if missing:
+        by_idx.update({c.idx: c for c in db.scalars(
+            select(Chunk).where(Chunk.book_id == book_id, Chunk.idx.in_(missing)))})
+    log.info("retrieved", extra={"book_id": str(book_id), "vector_hits": len(vec), "lexical_hits": len(lex),
+                                 "from_lexical_only": len(missing)})
+    return [by_idx[i] for i in top]
 
 
 def check_citations(answer: str, chunks: list[Chunk], converted: bool) -> tuple[str, list[str]]:
@@ -69,12 +119,16 @@ def _page_label(c: Chunk, converted: bool) -> str:
     return f"{prefix}page {c.page_start}" if c.page_start == c.page_end else f"{prefix}pages {c.page_start}-{c.page_end}"
 
 
-def answer_question(db: Session, book_id: uuid.UUID, title: str, question: str, converted_pages: bool = False) -> str:
-    """`converted_pages`: the book was a .doc converted to PDF, so page numbers are
-    those of the converted PDF and are cited as [converted p. N]."""
+def answer_question(db: Session, book: Book, question: str) -> str:
+    """For a .doc book, page numbers are those of the converted PDF and are cited
+    as [converted p. N]. Raises IncompatibleEmbeddings before any model call if
+    the book was indexed with another embedding model."""
+    book_id, title = book.id, book.title
+    converted_pages = book.file_path.lower().endswith(".doc")
     ai = AI(book_id=book_id)
-    [qvec] = ai.embed([question], purpose="embed_query")
-    chunks = retrieve(db, book_id, qvec)
+    check_compatible(book, ai)
+    qvec = ai.embed_query(question)
+    chunks = retrieve(db, book_id, qvec, query_text=question)
     if not chunks:
         return INSUFFICIENT
 

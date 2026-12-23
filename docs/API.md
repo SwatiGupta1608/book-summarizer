@@ -14,7 +14,14 @@
 Book    = { id: uuid, title: string, status: "processing" | "ready" | "failed",
             summary: string | null,   // exactly 100 words once ready
             error: string | null,     // user-facing reason when failed
-            created_at: ISO-8601 }
+            created_at: ISO-8601,
+            progress: Progress | null,     // while processing: what the worker is doing
+            summary_model: string | null } // chat model that wrote the summary; "fake-chat" =
+                                           // offline test placeholder; null = not recorded
+Progress = { stage: string,   // extracting | embedding | selecting_evidence | summarizing_sections |
+                              // combining | final_summary | waiting_for_quota | retrying | saving | queued
+             message: string, // short text for the UI, e.g. "Summarizing sections"
+             done: int | null, total: int | null }  // e.g. 3 of 12
 Message = { id: uuid, session_id: string, question: string, answer: string, created_at: ISO-8601 }
 Auth    = { access_token: string, email: string }
 ```
@@ -61,7 +68,11 @@ These match `frontend/lib/types.ts`.
 | 415 | e.g. `.docx isn't supported yet…`, `Only PDF and Word 97-2003 (.doc) files are supported`, `This file is not a valid PDF.`, `This looks like a .docx file renamed to .doc…`, `…It may be damaged.` | Wrong extension, content that doesn't match the extension (signature check), a renamed `.docx`, or a broken `.doc` container |
 | 422 | `file: Field required` | No `file` field |
 
-Problems found later by the worker don't produce an HTTP error. The book becomes `status: "failed"` with an `error` message instead. Examples: a scanned PDF, a password-protected file, no extractable text, LibreOffice missing, or AI misconfiguration.
+Problems found later by the worker don't produce an HTTP error. The book becomes `status: "failed"` with an `error` message instead. Examples: a scanned PDF, a password-protected file, no extractable text, LibreOffice missing, AI misconfiguration, or, with Groq, a book that needs more than a whole day's free quota ("This book needs up to N AI requests…").
+
+**Out of quota is not a failure:** if the daily quota is short right now, the book stays `processing` with `progress.stage = "waiting_for_quota"` and a message like "Waiting for the AI service's daily quota (resumes about 14:30 UTC). Progress so far is saved." It resumes on its own.
+
+**Ask latency with Groq's free tier:** the API and worker share a limit of 8,000 tokens per minute through one Postgres-backed rate limiter. Book processing always leaves 3,500 tokens per minute (about one answer) free for questions. A question asked right after another can still wait up to 30 s before it is sent. That wait is deliberate pacing. Beyond 30 s the answer is 503 "The AI service is busy".
 
 ```bash
 curl -H "Authorization: Bearer $T" -F "file=@book.pdf" localhost:8000/api/books
@@ -83,7 +94,7 @@ curl -H "Authorization: Bearer $T" -F "file=@book.pdf" localhost:8000/api/books
 
 | Status | Body | When |
 |---|---|---|
-| **200** | `Book` | Yours. Poll this until `status` is `ready` or `failed` |
+| **200** | `Book` | Yours. Poll this until `status` is `ready` or `failed`; `progress` tells you the current stage meanwhile |
 | 401 / 404 | | |
 
 ### `DELETE /books/{book_id}`
@@ -101,16 +112,20 @@ curl -H "Authorization: Bearer $T" -F "file=@book.pdf" localhost:8000/api/books
 - `question`: 1–2000 characters, not blank. Surrounding whitespace is trimmed.
 - `session_id`: 1–64 characters of `[A-Za-z0-9_-]`. The UI sends one `crypto.randomUUID()` per browser window.
 
-What it does: it embeds the question, retrieves the 6 nearest chunks of this book, and asks the chat model to answer only from them. Citations are then validated against the retrieved pages before the answer is saved.
+What it does:
+1. Checks that the book was indexed with the active embedding model.
+2. Embeds the question and retrieves the 6 nearest chunks of this book.
+3. Asks the chat model (Azure OpenAI or Groq, per `AI_PROVIDER`) to answer only from those chunks.
+4. Validates the citations against the retrieved pages, then saves the answer.
 
 | Status | Body | When |
 |---|---|---|
 | **200** | `Message` | The answer cites pages: `[p. N]` or `[p. N-M]` for a PDF, `[converted p. N]` for a `.doc`. If the book doesn't cover the question, the answer is exactly `The book doesn't provide enough information to answer that.` |
 | 401 / 404 | | |
-| 409 | `This book is still being processed…` or `This book failed to process…` | The book isn't `ready` |
+| 409 | `This book is still being processed…`, `This book failed to process…`, or `This book was indexed with a different AI configuration and must be re-indexed…` | The book isn't `ready`, or its chunks were embedded by another embedding model (fixed by `python -m app.reindex`) |
 | 422 | field message | Blank or too-long question; bad `session_id` |
-| 502 | `The AI service failed to respond…`, `…is not configured correctly…`, `…rejected this request…` | An Azure error after the SDK's own retries, Azure misconfiguration, or a content filter |
-| 503 | `The AI service is busy. Please try again in a minute.` | Azure rate limit (429) after retries |
+| 502 | `The AI service failed to respond…`, `…is not configured correctly…`, `…rejected this request…`, `…returned an empty answer…` | A provider error after the SDK's own retries, a wrong key or model name, a rejected request, or an empty reasoning-model reply |
+| 503 | `The AI service is busy. Please try again in a minute.`, `The AI service's daily free quota is used up…`, or `The embedding model could not be loaded…` | Per-minute rate limit (429) after retries; Groq daily quota exhausted; local embedding model unavailable |
 
 ### `GET /books/{book_id}/messages`
 **Auth:** Bearer. Returns all of this user's Q&A for the book, from every session, oldest first. The UI groups them by `session_id`: the current window's session, plus "Past sessions".

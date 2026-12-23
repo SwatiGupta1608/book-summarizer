@@ -10,18 +10,23 @@ This file records how to reproduce the checks and what each day's run showed.
 > - limits, errors and HTTP codes
 > - history and sessions
 >
-> They say **nothing** about the quality of summaries or answers. Results marked **AZURE** come from real Azure OpenAI deployments. `scripts/e2e_check.py` decides the label from `llm_calls.model`, the model the worker actually used, so a run can't be mislabelled.
+> They say **nothing** about the quality of summaries or answers. Results marked **REAL** come from real models: so far **Groq** (`openai/gpt-oss-20b`) plus the local `BAAI/bge-small-en-v1.5` embedding model. **Azure OpenAI has still never been called.** `scripts/e2e_check.py` decides the label from `llm_calls.model`, the model the worker actually used, so a run can't be mislabelled.
 
 ## Status at a glance
 
-| Area | Offline | Azure |
-|---|---|---|
-| Auth, ownership, HTTP codes, sessions, history | ✅ verified | n/a (provider-independent) |
-| PDF and `.doc` ingestion, 520-page PDF, page coverage, budget guard | ✅ verified | ⏳ pending |
-| Retrieval cites the right pages (beginning, middle, end, absent) | ✅ verified | ⏳ pending |
-| 1536-dimension embeddings, token and latency recording | ✅ against a mocked Azure HTTP API (`tests/test_azure_errors.py`) | ⏳ pending (`python -m app.azure_check`) |
-| Summary quality, exact 100 words from a real model, grounded answers | – (cannot be checked offline) | ⏳ pending |
-| Hosted deployment | – | deferred |
+| Area | Offline | Groq + local embeddings (real) | Azure (real) |
+|---|---|---|---|
+| Auth, ownership, HTTP codes, sessions, history | ✅ verified | ✅ verified (short PDF) | n/a (provider-independent) |
+| PDF and `.doc` ingestion, page coverage | ✅ verified (incl. 520 pages) | ✅ verified (6-page PDF, 3-page `.doc`) | ⏳ pending |
+| 520-page book with a real model | – | ✅ Phase 2: hybrid strategy, 14 requests, 32.6k tokens, 441 s | ⏳ pending |
+| Resumable jobs, leases, deferral, shared quota | ✅ tests against real Postgres | ✅ shared bucket synced with Groq headers in the real run | ⏳ pending |
+| Hybrid retrieval cites the right pages (beginning/middle/end); absent fact → insufficient | ✅ lexical only | ✅ verified (520 pages, after the Phase 2 retrieval fix) | ⏳ pending |
+| Real embeddings stored (model + size recorded per book) | – | ✅ 384 dims | ⏳ pending (`app.azure_check`) |
+| Real summary, exactly 100 words, grounded answers | – | ✅ verified | ⏳ pending |
+| Tokens and latency in `llm_calls` | word counts only | ✅ real token counts | ⏳ pending |
+| Hosted deployment | – | – | deferred |
+
+**The assignment requires Azure AI or AWS Bedrock.** Groq is a temporary real-LLM alternative that proves the pipeline with a real model. It does **not** satisfy the "Azure AI/AWS Bedrock" or "any Azure service" requirement.
 
 **Why Azure is pending:** `AZURE_OPENAI_ENDPOINT` and `AZURE_OPENAI_API_KEY` are not set in `backend/.env`; they are still template placeholders. The deployment names `AZURE_OPENAI_CHAT_DEPLOYMENT` and `AZURE_OPENAI_EMBEDDING_DEPLOYMENT` hold template defaults that haven't been confirmed against a real resource.
 
@@ -38,6 +43,7 @@ Start PostgreSQL, the API, the worker and the frontend as described in the [root
 
 # Azure smoke test: one embedding call and one chat call. Prints names and counts, never secrets.
 .venv/bin/python -m app.azure_check          # exit 0 ok, 2 settings missing, 1 call failed
+.venv/bin/python -m app.groq_check           # same for Groq + local embeddings (uses 1 Groq request)
 
 # End-to-end, against the RUNNING API and worker, with whatever provider the worker uses.
 .venv/bin/python scripts/e2e_check.py              # short PDF + .doc + 520-page PDF + Q&A + history
@@ -58,7 +64,8 @@ Start PostgreSQL, the API, the worker and the frontend as described in the [root
 
 **Two kinds of check:**
 - **Strict checks** (retrieval, citations, limits) must pass for any provider.
-- **Quality checks** (does the answer *say* "Glass Spring"?) are strict on Azure. Offline they are printed as `INFO` and not counted.
+- **Quality checks** (does the answer *say* "Glass Spring"? is the summary real?) are strict with any real provider (Azure or Groq). Offline they are printed as `INFO` and not counted.
+- **Groq quota:** `--skip-long --skip-doc` uses about 6 Groq requests, and `--skip-long` about 10. The free tier allows 100 per day. The 520-page book is refused up front on the free tier, because it needs more than a day's quota.
 
 **Planted facts in the long PDF:**
 
@@ -79,6 +86,233 @@ To complete Azure verification:
 6. Record the results in the Day 3 section below.
 
 ---
+
+## Phase 2 (2026-12-23): large books on the free tier
+
+**What changed:**
+- the hybrid extractive-abstractive summary
+- resumable checkpointed jobs, with leases and heartbeats
+- quota deferral and a Postgres-shared rate limiter
+- progress in the UI
+- summary provenance (`summary_model`)
+- hybrid (vector + full-text) retrieval
+
+The design is in [ARCHITECTURE](ARCHITECTURE.md#pipeline-resumable-stages). Setup is as in Phase 1, plus migrations 003 and 004.
+
+### Migrations 003 and 004 (real database, additive only)
+- **Backup first:** `pg_dump -Fc` before 003, into the session scratchpad (not committed).
+- **Row counts before and after 003 were identical:** 39 users, 57 books, 69 messages, 2,039 chunks, 427 `llm_calls`.
+- **Backfill of `summary_model`:** 29 ready books → `fake-chat` (offline placeholders), 8 → `openai/gpt-oss-20b`, and 20 failed books with no summary → NULL.
+- **004** adds only a GIN full-text index on `chunks`.
+- **No summary was regenerated and nothing was deleted.** `python -m app.reindex` now lists who wrote each summary: "29 book(s) have offline test summaries (not real). They are not regenerated automatically…"
+
+### Dry run before spending quota: `python -m app.plan varnholt-520.pdf --evidence`
+```
+document: 520 pages, 215,226 words (~301,316 tokens)
+AI_PROVIDER=groq  strategy=hybrid  prompt budget=6000 tokens
+  hybrid (worst case): 17 requests, ~57,827 tokens reserved, 12 sections
+  full   (worst case): 68 requests, ~419,510 tokens reserved
+daily quota (openai/gpt-oss-20b): used 41/100 requests, ~63,285/200,000 tokens in the last 24 h; ...
+  hybrid run fits: 49 requests / ~106,715 tokens available to ingestion
+```
+
+**The first dry run exposed a bug:** sentence de-duplication at Jaccard 0.6 treated templated sentences that name *different* people as duplicates, so only 1,360 of 18,000 evidence words survived.
+- **Fix:** threshold 0.8, rank the whole section, and keep filling after duplicates are dropped.
+- **Result:** 15,294 words.
+
+### Offline full run (`AI_PROVIDER=fake SUMMARY_STRATEGY=hybrid`, separate API/worker on port 8001)
+- **Result:** 24/25 checks passed.
+- **The one failure was the check itself.** It expected to *see* the section stage, but offline the whole summary takes 0.17 s, too short for 3 s polling. The check now requires that some progress was reported.
+- **Run details:** the 520-page book was ready in 10 s, with 12 chapter-aware sections and 13 chat requests. Citations p. 4 / pp. 259–261 / pp. 514–515 were all correct, and the absent question returned "insufficient".
+
+### REAL run: 520-page book, `scripts/e2e_check.py --skip-short` (Groq gpt-oss-20b + local bge-small)
+One controlled run, uploaded through the public API exactly like the UI.
+
+**Progress seen by polling:**
+
+| Time | Stage |
+|---|---|
+| 4 s | Reading the document |
+| 7 s | Indexing the book for questions (861 chunks) |
+| 148 s | Choosing representative passages |
+| 152 s | Summarizing sections 1/12 … |
+| 383 s | Writing the 100-word summary |
+| 441 s | ready |
+
+**Job stats** (`ingestion_jobs.stats`, as stored):
+
+| Metric | Value |
+|---|---|
+| Strategy / sections | hybrid / 12 sections by **chapters** (26 chapters detected) |
+| Book | 520 pages, 215,226 words (~301k estimated tokens), 861 chunks; every page indexed |
+| Evidence sent to the model | 15,294 words from 474 chunks, **1/14.1 of the book** |
+| Chat requests | **14**: 12 section summaries, 1 final draft, 1 length fix (worst-case plan: 17) |
+| Tokens (Groq's counts) | **32,564**: 28,999 prompt + 3,565 completion (worst-case plan: 57,827; reserved: 42,951) |
+| Failed calls / attempts / deferrals | 0 / 1 / 0 |
+| Time | 439 s server-side: embedding 145 s (local CPU), evidence selection 1.4 s, summarization 290 s, of which **276 s was deliberate waiting for the 8k tokens-per-minute limit** |
+| Summary | exactly 100 words, `summary_model = openai/gpt-oss-20b` |
+
+**The summary** (real model output, unedited):
+> The Varnholt Chronicle follows a city besieged by winters, fever, fires, and storms that repeatedly damage timber streets and breach the sea wall, forcing councils to debate repairs versus patience. Amid these crises, guild elections, grazing‑right disputes, and merchants bringing spices, dyes, and war rumours test the fragile social fabric. Ordinary citizens—brewers, ropemakers, ferry captains, archivists, and tax collectors—argue over action, patience, or faith while laws are drafted yet ignored. The narrative culminates in the completion of Doran Pell's Ninefold Lock and the Treaty of Lanternfall, where the city's keys pass to its people's council, symbolizing a shift toward autonomy.
+
+It reflects the book's filler themes and the middle (p. 260) and end (p. 515) facts. The founding fact (p. 4) reached the evidence and the section summary, but not the final 100 words. That is a judgment call by the model, not a coverage gap.
+
+**Q&A in the same run: 13/15 checks passed.**
+- **Passed:** beginning (p. 4), end (p. 515), absent (telescope → insufficient), history (4 Q&A under one session), and another account getting 404.
+- **Failed:** the middle question, "What did the engineer Doran Pell build in the Crane Hills?", returned "insufficient information".
+- **Diagnosis** (local embeddings only, no quota spent): with vector search alone, the fact chunk (pp. 259–260) ranked **57th**. Small embedding models are weak on rare proper nouns.
+- **Fix:** hybrid retrieval. pgvector top 30 and Postgres full-text top 30 are fused by Reciprocal Rank Fusion, backed by a GIN index (migration 004). Offline, it put all three facts in the top 6.
+
+**Re-asked through the HTTP API after the fix (real, same book, a new session): 4/4 passed.**
+```
+PASS beginning cites=[(4, 4)]     Queen Ilsabet Marrow founded Varnholt, and she named the spring there the Glass Spring. [p. 4]
+PASS middle    cites=[(260, 260)] The engineer Doran Pell built the Ninefold Lock, a stair of nine stone chambers that
+                                  lifted barges forty metres up the Crane Hills. [p. 260]
+PASS end       cites=[(515, 515)] The treaty signed on the island of Osk was the **Treaty of Lanternfall**[p. 515].
+PASS absent    The book doesn't provide enough information to answer that. ...
+history messages for book: 8 sessions: 2      (two "windows", both kept)
+```
+
+**Quota after Phase 2:**
+- Groq's own header reported **36 of 100 requests remaining**.
+- The shared `ai_quota` bucket showed `day_requests = 36.0`, synced from that header.
+- `llm_calls`: 63 successful gpt-oss-20b calls and 116k tokens in 24 h; the only failed call is the Phase 1 empty completion.
+- No limit was hit and no 429 was received.
+
+### Tests: `pytest -q`, **106 passed**
+That is the 82 earlier tests plus 24 in `tests/test_phase2.py`. The DB tests run against the real Postgres, and no model is called.
+- **Sections:** chapter detection, word-balanced fallback, prose mentions of "chapter" ignored, every page in exactly one section.
+- **Evidence:**
+  - beginning, middle and end of each section represented
+  - the planted rare facts (pp. 4/260/515) selected
+  - compression of at least 8×
+  - budgets and prompt limits respected
+  - proportional allocation with a minimum
+  - deterministic selection
+  - duplicate removal
+  - the hybrid plan within 15–30 requests and 80k tokens, while the full strategy is not
+- **Quota:**
+  - minute refill and wait
+  - background leaving headroom for questions
+  - `Retry-After` blocking everyone
+  - 8 racing threads that cannot overspend one bucket (exactly 3 of 3 affordable reservations succeed)
+  - day shortfall: a book job is deferred while a question gets a clear 503
+  - settle refunding unused day tokens and syncing headers
+- **Pipeline:**
+  - atomic hybrid run (no staged rows or checkpoints left, provenance recorded)
+  - resume after a failure (pages, embeddings and evidence reused; finished sections served from checkpoints)
+  - a failed final stage re-runs only the final stage
+  - quota exhaustion defers without using an attempt, then resumes
+  - an expired lease is reclaimed, and the old worker can neither commit nor change the job
+  - re-embedding never changes `summary_model`
+  - strategy selection per provider
+- **Retrieval:** a sanitized full-text query, and hybrid search finding a rare name that vectors alone miss.
+
+Frontend: `npx tsc --noEmit` and `npm run lint` are clean. The only UI changes are one progress line and an "Offline test summary" label. No redesign.
+
+### Not verified in Phase 2
+- **A real public-domain book** (optional in the plan): skipped to keep quota for final verification and evaluators.
+- **The browser UI against the real run:** progress was verified through the same polling endpoint the UI uses, but no scripted browser session.
+- **A real crash or takeover, or a real quota deferral, against Groq:** these paths are verified by the DB-backed tests with a scripted provider, not by killing a worker during a real run.
+- **Azure OpenAI and AWS Bedrock:** still never called. That remains the main blocker for the assignment's provider requirement.
+
+## Phase 1 (2026-12-23): real LLM via Groq + local semantic embeddings
+
+**Setup:**
+- `AI_PROVIDER=groq` with `GROQ_CHAT_MODEL=openai/gpt-oss-20b` (Groq free tier).
+- Local `BAAI/bge-small-en-v1.5` embeddings: fastembed 0.10.0 on ONNX Runtime 1.32, 384 dims.
+- Postgres 17 + pgvector, migration 002 applied, LibreOffice 26.8.3, macOS on Apple Silicon.
+
+All results below come from **real API calls**.
+
+### Model choice (checked against the account)
+- **Available models:** `GET /models` returned 11 models. Chat candidates were `openai/gpt-oss-20b`, `openai/gpt-oss-120b` and `qwen/qwen3.8-27b`. **None are embedding models.**
+- **Limits:** response headers on this key show, for every model, **100 requests per day** and **8,000 tokens per minute**. Tokens per day isn't reported.
+- **Kept `openai/gpt-oss-20b`** (configurable with `GROQ_CHAT_MODEL`):
+  - It answered a grounded test question correctly with a page citation, in under 0.6 s.
+  - Its reasoning (`reasoning_effort=low`) helps with the exact-word-count step.
+  - With `include_reasoning: false`, only the final answer is returned.
+- **Not chosen:** `gpt-oss-120b` cited with full-width `【p. 4】` brackets (now normalized). `qwen3.8-27b` was also fine, and is a cheaper option without reasoning.
+
+### Smoke test: `python -m app.groq_check`
+```
+api key: accepted | 11 models available | openai/gpt-oss-20b: available (context window 131072)
+chat: reply='ready'                     (261 ms, 78 prompt + 18 completion tokens)
+embeddings: BAAI/bge-small-en-v1.5 -> 384 dims, norms [1.0, 1.0, 1.0],
+            similarity related=0.524 unrelated=0.253 -> OK
+```
+
+### End-to-end: `scripts/e2e_check.py --skip-long`, **19/19 checks passed, provider REAL**
+The final run is below; three earlier runs gave the same 19/19.
+
+| Check | Result |
+|---|---|
+| Short PDF, 6 pages: `processing` → `ready` | ✅ in 25 s, 1 attempt (one 100-word fix call: 114 → 100 words) |
+| `.doc` fixture, 3 converted pages | ✅ in 25 s, 1 attempt (one fix call: 102 → 100) |
+| Real summaries, exactly 100 words | ✅ both, written by the model (see the log excerpts below) |
+| Real embeddings in pgvector | ✅ 10 chunks covering pages 1–6, every vector 384 dims, book records `BAAI/bge-small-en-v1.5` / 384 |
+| "Who founded Varnholt?" | ✅ "Queen Ilsabet Marrow founded Varnholt. [p. 4]" |
+| "What was the name of the spring…?" | ✅ "The spring was called the Glass Spring. [p. 4]" |
+| "Who invented the telescope?" (absent) | ✅ "The book doesn't provide enough information to answer that. …" |
+| `.doc`: "Who carved the otter…?" | ✅ "…carved by the mason Hester Quill. [converted p. 2]" |
+| History | ✅ all 3 Q&A stored under the window's `session_id` |
+| Account isolation | ✅ another account gets 404 for the book, asking and history |
+
+**Example real summary** (short PDF, an earlier run): *"Varnholt Short chronicles the rise of a coastal city from its founding by Queen Ilsabet Marrow to its present turmoil, weaving political intrigue, social inequality, and natural disaster …"* (100 words).
+
+**Token usage and latency recorded in `llm_calls`** (final run; Groq's real token counts):
+
+| Book | Purpose | Model | Calls | Prompt | Completion | Time |
+|---|---|---|---|---|---|---|
+| Short PDF | section_summary | openai/gpt-oss-20b | 1 | 3,172 | 247 | 1.2 s |
+| | book_summary | openai/gpt-oss-20b | 1 | 385 | 177 | 0.7 s |
+| | book_summary_fix | openai/gpt-oss-20b | 1 | 290 | 1,258 (mostly hidden reasoning) | 16.3 s (incl. pacing wait) |
+| | embed_chunks | BAAI/bge-small-en-v1.5 (local) | 1 | 3,550 | – | ~1.1 s |
+| | answer | openai/gpt-oss-20b | 3 | 7,035 | 159 | 42.6 s total (incl. pacing waits) |
+| `.doc` | section_summary + book_summary + fix + answer | openai/gpt-oss-20b | 4 | 1,314 | 1,321 | – |
+
+- **Answer latency:** Groq's own time is 0.4–1.3 s. Seen from the API, a question takes 1.0–2.5 s when the per-minute budget is free, and up to about 28 s when it follows other calls within the same minute. That wait is the limiter keeping within 8,000 tokens per minute.
+- **Estimate vs real:** the 1.4 tokens-per-word estimate gave about 3,870 for a section Groq counted as 3,172, about 20% high, which is the safe direction.
+- **Total Groq use for all of Phase 1 development and verification:** about 44 of the 100 daily requests and about 63k tokens, including 1 failed call (found and fixed below).
+
+### Issues the real runs revealed, and their fixes
+| Issue (observed) | Fix | Regression test |
+|---|---|---|
+| Groq reserves prompt + `max_completion_tokens` against the per-minute limit, and the API and worker share it. One answer got a real 429 (SDK retry recovered it), and a sliding-window limiter then over-waited 52 s | `RateLimiter` became a refilling token bucket matching Groq's metering, synced from the `x-ratelimit-remaining-tokens` header after every call | `test_rate_limiter_is_a_refilling_bucket`, `…_syncs_with_the_providers_remaining_tokens` |
+| The 100-word fix prompt made `gpt-oss` reason until the budget ran out: 1,424 completion tokens and an **empty answer**. The whole job was retried, repeating the section summary | Exact-length calls get 4× `GROQ_REASONING_TOKENS`. A retryable failure inside the fix loop now uses one attempt instead of restarting the job | `test_exact_length_calls_get_a_larger_reasoning_allowance`, `test_a_failed_fix_attempt_uses_one_attempt_not_the_whole_job` |
+| A summary draft used 905 of 912 completion tokens (a near miss) | Same: separate reasoning allowances per purpose | same |
+| Answers reserved about 4.2k tokens each but used at most 160 completion tokens, which slowed Q&A | Default `GROQ_REASONING_TOKENS` lowered to 512 (4× for exact-length calls) | `test_groq_settings_and_budget` |
+| `gpt-oss` writes `[p.\u202f4]`, and `gpt-oss-120b` wrote `【p. 4】` | `clean_model_text` normalizes both before citation checks | `test_groq_chat_sends_reasoning_params_and_returns_only_the_answer`, `test_citations_with_odd_spacing_survive_validation` |
+
+### Database migration and re-index (real database)
+- **Backup:** a `pg_dump` was taken before migrating.
+- **Migration 002:** 31 users, 49 books, 52 messages and 1,995 chunks were identical before and after. The column changed from `vector(1536)` to `vector`. 29 indexed books were backfilled as `fake-embedding` / 1536.
+- **Re-index on an old book indexed by the fake provider:**
+  - `POST /ask` → **409** "…must be re-indexed…", with no model call made.
+  - `python -m app.reindex --book <id>` re-embedded it locally, using no Groq quota. The summary was unchanged.
+  - `POST /ask` → **200**, "…mason Hester Quill. [converted p. 2]".
+- **Still to do:** 28 older ready books still use fake embeddings. `python -m app.reindex --apply` will move them over; it wasn't run on all of them, so as to leave the test data as it was. Their summaries are fake text: use `--resummarize`, or delete them.
+
+### Tests
+- **`pytest`: 82 passed**: the 45 existing tests, plus 35 new in `tests/test_groq_and_embeddings.py` and 2 new in `tests/test_summarize.py`.
+- **No test uses the network or the Groq quota.** Groq is tested through the real `openai` SDK on a mock HTTP transport. Local-model tests run only when the model is cached; the pgvector test runs only when the database is up.
+
+### Not verified in Phase 1
+- **The 520-page book with a real model:**
+  - **Requests:** `plan_cost` gives a worst case of **68 requests**. With Groq's 6k-token budget the book splits into 58 sections, against 27 with Azure's 12k budget.
+  - **Tokens:** the worst case is about **420k tokens**, which is more than the free tier's assumed 200k per day. `ensure_daily_capacity` therefore refuses it up front, by design.
+  - **Time:** at 8k tokens per minute it would also take about 50 minutes of pacing.
+  - That makes it a Phase 2 item: checkpointing, and resuming across quota windows.
+- **Browser UI against Groq:** the frontend is unchanged and was served (HTTP 200), but no scripted browser run was repeated in Phase 1. The earlier Playwright scripts were never committed.
+- **Azure OpenAI:** still never called with real credentials.
+
+### Phase 2: changes needed for large books
+Items 1, 2, 3 and 5 below were done in Phase 2 (see above). Item 4 is still open: chat budgets still use 1.4 tokens per word, which measures about 20% high (safe).
+1. Checkpoint per section and per embedding batch.
+2. Quota-aware scheduling (defer instead of fail).
+3. Rate-limit state in the database.
+4. A real tokenizer for chat budgets.
+5. A heartbeat on long jobs.
 
 ## Day 3 (2026-12-22): Azure hardening, end-to-end tooling, docs
 

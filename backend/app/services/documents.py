@@ -82,19 +82,42 @@ def extract_document(path: Path) -> tuple[list[str], bool]:
     return extract_pages(path), False
 
 
-def chunk_pages(pages: list[str], size: int = CHUNK_WORDS, overlap: int = CHUNK_OVERLAP) -> list[ChunkData]:
+class ChunkTooLarge(UnreadableDocument):
+    """Text that cannot be split to fit the embedding model (e.g. one enormous 'word')."""
+
+
+def chunk_pages(
+    pages: list[str],
+    size: int = CHUNK_WORDS,
+    overlap: int = CHUNK_OVERLAP,
+    max_tokens: int | None = None,
+    count_tokens=None,
+) -> list[ChunkData]:
+    """Overlapping word windows that remember their pages.
+
+    With `max_tokens` + `count_tokens` (the embedding model's real tokenizer),
+    a window that would exceed the model's input limit is shrunk until it fits,
+    so nothing is silently truncated by the model. The next window always starts
+    `overlap` words before the end of the previous one, so every word is covered.
+    """
     # Flatten to (word, page_number) so every chunk knows which pages it spans.
     words = [(w, n) for n, text in enumerate(pages, start=1) for w in text.split()]
     chunks: list[ChunkData] = []
-    step = size - overlap
-    for start in range(0, len(words), step):
-        window = words[start : start + size]
-        chunks.append(ChunkData(
-            idx=len(chunks),
-            page_start=window[0][1],
-            page_end=window[-1][1],
-            text=" ".join(w for w, _ in window),
-        ))
-        if start + size >= len(words):
+    start = 0
+    while start < len(words):
+        n = size
+        window = words[start : start + n]
+        text = " ".join(w for w, _ in window)
+        if max_tokens and count_tokens:
+            while count_tokens(text) > max_tokens:
+                if n <= overlap + 1:
+                    raise ChunkTooLarge("This document contains text that can't be indexed "
+                                        "(an extremely long run of characters without spaces).")
+                n = max(overlap + 1, int(n * 0.85))
+                window = words[start : start + n]
+                text = " ".join(w for w, _ in window)
+        chunks.append(ChunkData(idx=len(chunks), page_start=window[0][1], page_end=window[-1][1], text=text))
+        if start + len(window) >= len(words):
             break
+        start += len(window) - overlap
     return chunks

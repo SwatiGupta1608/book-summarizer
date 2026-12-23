@@ -1,4 +1,4 @@
-"""ORM classes mirroring the tables in migrations/001_init.sql.
+"""ORM classes mirroring the tables in migrations/*.sql.
 
 The SQL migration is the source of truth for the schema; these classes only
 describe it to SQLAlchemy so queries are typed. Keep the two in sync.
@@ -9,6 +9,7 @@ from datetime import datetime
 
 from pgvector.sqlalchemy import Vector
 from sqlalchemy import ForeignKey, Text, func
+from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
 
@@ -35,6 +36,14 @@ class Book(Base):
     error: Mapped[str | None] = mapped_column(Text)
     summary: Mapped[str | None] = mapped_column(Text)
     page_count: Mapped[int | None]
+    # Which embedding model indexed this book's chunks, and its vector size.
+    # A book is only searched with the same model (see services/qa.py).
+    embedding_model: Mapped[str | None] = mapped_column(Text)
+    embedding_dim: Mapped[int | None]
+    # Processing progress shown by the UI while status == 'processing' (polled).
+    progress: Mapped[dict | None] = mapped_column(JSONB)
+    # Chat model that wrote `summary` ("fake-chat" = offline test text, not AI output).
+    summary_model: Mapped[str | None] = mapped_column(Text)
     created_at: Mapped[datetime] = mapped_column(server_default=func.now())
     updated_at: Mapped[datetime] = mapped_column(server_default=func.now(), onupdate=func.now())
 
@@ -49,6 +58,10 @@ class IngestionJob(Base):
     run_after: Mapped[datetime] = mapped_column(server_default=func.now())
     locked_at: Mapped[datetime | None]
     last_error: Mapped[str | None] = mapped_column(Text)
+    lease_owner: Mapped[str | None] = mapped_column(Text)
+    heartbeat_at: Mapped[datetime | None]
+    deferrals: Mapped[int] = mapped_column(default=0)
+    stats: Mapped[dict | None] = mapped_column(JSONB)
     created_at: Mapped[datetime] = mapped_column(server_default=func.now())
     updated_at: Mapped[datetime] = mapped_column(server_default=func.now(), onupdate=func.now())
 
@@ -61,7 +74,7 @@ class Chunk(Base):
     page_start: Mapped[int]
     page_end: Mapped[int]
     text: Mapped[str] = mapped_column(Text)
-    embedding: Mapped[list[float]] = mapped_column(Vector(1536))
+    embedding: Mapped[list[float]] = mapped_column(Vector())
 
 
 class Message(Base):
@@ -89,3 +102,35 @@ class LlmCall(Base):
     ok: Mapped[bool]
     error: Mapped[str | None] = mapped_column(Text)
     created_at: Mapped[datetime] = mapped_column(server_default=func.now())
+
+
+class IngestionCheckpoint(Base):
+    __tablename__ = "ingestion_checkpoints"
+    book_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("books.id", ondelete="CASCADE"), primary_key=True)
+    stage: Mapped[str] = mapped_column(Text, primary_key=True)
+    key: Mapped[str] = mapped_column(Text, primary_key=True)
+    fingerprint: Mapped[str] = mapped_column(Text)
+    data: Mapped[dict] = mapped_column(JSONB)
+    created_at: Mapped[datetime] = mapped_column(server_default=func.now())
+
+
+class StagedChunk(Base):
+    __tablename__ = "staged_chunks"
+    book_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("books.id", ondelete="CASCADE"), primary_key=True)
+    idx: Mapped[int] = mapped_column(primary_key=True)
+    fingerprint: Mapped[str] = mapped_column(Text)
+    page_start: Mapped[int]
+    page_end: Mapped[int]
+    text: Mapped[str] = mapped_column(Text)
+    embedding: Mapped[list[float]] = mapped_column(Vector())
+
+
+class AIQuota(Base):
+    __tablename__ = "ai_quota"
+    name: Mapped[str] = mapped_column(Text, primary_key=True)
+    minute_tokens: Mapped[float]
+    minute_requests: Mapped[float]
+    day_tokens: Mapped[float]
+    day_requests: Mapped[float]
+    updated_at: Mapped[datetime]
+    blocked_until: Mapped[datetime | None]

@@ -1,7 +1,7 @@
 # Book Summarizer & Query AI Agent
 
 Upload a whole book, even one of 500+ pages, as a PDF or a legacy Word 97–2003 `.doc`. You get:
-- a summary of **exactly 100 words**, built with a map-reduce RAG pipeline rather than one prompt
+- a summary of **exactly 100 words**, built with a map-reduce RAG pipeline rather than one prompt. On a free-tier model it summarizes chapter-aware, selected evidence (about 15 requests for 500 pages); with Azure it can read every word
 - answers to your questions drawn only from the book, each citing the pages it came from
 - a library of your books and every Q&A session. Each browser window is its own session.
 
@@ -11,7 +11,7 @@ Upload a whole book, even one of 500+ pages, as a PDF or a legacy Word 97–2003
 | API | FastAPI, SQLAlchemy, JWT auth | [`backend/app`](backend/app) |
 | Worker | Python process with a Postgres job queue | [`backend/app/worker.py`](backend/app/worker.py) |
 | Database | PostgreSQL 17 + pgvector | [`backend/docker-compose.yml`](backend/docker-compose.yml) |
-| AI | Azure OpenAI: a chat deployment and `text-embedding-3-small` (1536 dimensions) | [`backend/app/services/ai.py`](backend/app/services/ai.py) |
+| AI | Chosen with `AI_PROVIDER` (table below). **Azure OpenAI** is the assignment's target; **Groq + local embeddings** is the temporary real-LLM setup that has actually been verified | [`backend/app/services/ai.py`](backend/app/services/ai.py) |
 
 **Documentation**
 - [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md): components, ingestion, summarization, Q&A, data model, errors, observability
@@ -28,7 +28,7 @@ Upload a whole book, even one of 500+ pages, as a PDF or a legacy Word 97–2003
 | Python | 3.12, with [uv](https://docs.astral.sh/uv/) (or venv and pip) | API and worker |
 | Node.js | 20 or newer | Next.js frontend |
 | LibreOffice | 7 or newer, on the **worker** machine | `.doc` uploads only. PDFs work without it |
-| Azure OpenAI | a resource with a chat deployment and an embedding deployment | real summaries and answers. `AI_PROVIDER=fake` runs fully offline |
+| An AI provider | **Azure OpenAI** (chat + embedding deployments), **or** a free **Groq** API key | real summaries and answers. `AI_PROVIDER=fake` runs fully offline |
 
 ```bash
 brew install --cask libreoffice               # macOS
@@ -63,19 +63,42 @@ npm install && npm run dev                    # http://localhost:3000
 
 **Settings to edit in `backend/.env`** (never commit this file):
 - `JWT_SECRET`: generate one with `python3 -c "import secrets; print(secrets.token_urlsafe(48))"`.
-- `AI_PROVIDER`: `azure`, or `fake` to work offline without credentials. The fake gives mechanical stand-in summaries; see [backend/README.md](backend/README.md#ai_providerfake-offline-development-only).
-- `AZURE_OPENAI_ENDPOINT`, `AZURE_OPENAI_API_KEY`, `AZURE_OPENAI_CHAT_DEPLOYMENT`, `AZURE_OPENAI_EMBEDDING_DEPLOYMENT`.
+- `AI_PROVIDER`: picks the chat **and** embedding models together:
 
-Check Azure before switching over. This prints variable names and token counts only, never secrets:
+  | `AI_PROVIDER` | Chat | Embeddings | Status |
+  |---|---|---|---|
+  | `azure` | Azure OpenAI deployment | Azure OpenAI `text-embedding-3-small`, 1536 dims | Implemented; **not yet verified with real credentials** |
+  | `groq` | Groq `openai/gpt-oss-20b` (free tier) | Local `BAAI/bge-small-en-v1.5`, 384 dims (fastembed/ONNX, no API) | **Verified end-to-end with real calls** (see [VERIFICATION](docs/VERIFICATION.md)) |
+  | `fake` | Offline stand-in | Offline hashed words | Pipeline tests only. Never used as a fallback |
+
+- Azure: `AZURE_OPENAI_ENDPOINT`, `AZURE_OPENAI_API_KEY`, `AZURE_OPENAI_CHAT_DEPLOYMENT`, `AZURE_OPENAI_EMBEDDING_DEPLOYMENT`.
+- Groq: `GROQ_API_KEY` (plus optional model and limit settings, see [`backend/.env.example`](backend/.env.example)). The first run downloads the local embedding model, about 64 MB, into `backend/data/models`.
+
+> **Groq is a temporary real-LLM alternative.** The assignment requires Azure AI or AWS Bedrock and an Azure service. That integration is implemented but still **unverified**, because no Azure credentials have been available.
+
+Check a provider before switching over. Both print names, sizes and token counts, never secrets:
 ```bash
-.venv/bin/python -m app.azure_check
+.venv/bin/python -m app.groq_check     # Groq key, model availability, 1 real chat call, local embeddings
+.venv/bin/python -m app.azure_check    # 1 Azure embedding call + 1 chat call
+```
+
+**Large books on the free tier:** check the cost before uploading. This calls no chat model:
+```bash
+.venv/bin/python -m app.plan path/to/book.pdf --evidence   # requests/tokens vs remaining daily quota
+```
+Processing is resumable: a crash, restart or used-up quota continues from the last finished step, and the UI shows the current stage. Summaries made by the offline `fake` provider are labelled "Offline test summary" in the UI and in `app.reindex`. They are never regenerated automatically. To regenerate one (this uses quota): `.venv/bin/python -m app.reindex --book <id> --resummarize`.
+
+**Switching providers changes the embedding model**, so books indexed under the old one can't be searched until they're re-indexed. Asking about such a book returns 409 with that explanation. Nothing is deleted.
+```bash
+.venv/bin/python -m app.reindex            # report which books need it
+.venv/bin/python -m app.reindex --apply    # re-embed them (summaries and history are kept)
 ```
 
 **Quick checks**
 ```bash
 curl localhost:8000/api/health                       # {"status":"ok","database":"ok"}
 .venv/bin/python -m app.services.doc_convert --check # LibreOffice found?
-.venv/bin/python -m pytest -q                        # backend tests
+.venv/bin/python -m pytest -q                        # backend tests (no network, no API quota)
 .venv/bin/python scripts/e2e_check.py --skip-long    # end-to-end against the running API and worker
 cd ../frontend && npm run lint && npx tsc --noEmit
 ```
@@ -93,7 +116,7 @@ Details are in [backend/README.md → Supported formats](backend/README.md#suppo
 
 ```
 frontend/   Next.js app: login, library (upload + history), book page (summary + chat)
-backend/    FastAPI app, worker, migrations, tests, scripts (test-document generators, e2e and Azure checks)
+backend/    FastAPI app, worker, migrations, tests, scripts (test-document generators, e2e, Azure/Groq checks, re-index)
 docs/       Architecture, API reference, verification record
 ```
 

@@ -8,7 +8,7 @@ import { useRouter } from "next/navigation";
 import { ApiError, ask, getBook, getMessages, getToken, logError } from "@/lib/api";
 import { useBrowserValue } from "@/lib/hooks";
 import { getSessionId } from "@/lib/session";
-import type { Book, Message } from "@/lib/types";
+import { isTestSummary, progressText, type Book, type Message } from "@/lib/types";
 import { Alert, BookCover, Icon, icons, StatusBadge, timeAgo } from "../../components/ui";
 
 const SUGGESTIONS = ["Who is the main character?", "What are the central themes?", "How does the story end?"];
@@ -183,6 +183,9 @@ export default function BookPage({ params }: { params: Promise<{ id: string }> }
               {book.status === "processing" && (
                 <div>
                   <p className="text-sm text-stone-500">Reading the book, building the index and writing the summary. This can take a few minutes…</p>
+                  {progressText(book.progress) && (
+                    <p className="mt-2 text-sm font-medium text-stone-700">{progressText(book.progress)}</p>
+                  )}
                   <div className="mt-4 space-y-2">
                     {["w-full", "w-11/12", "w-full", "w-4/5", "w-2/3"].map((w, i) => (
                       <div key={i} className={`h-3 ${w} animate-pulse rounded bg-stone-100`} />
@@ -193,6 +196,11 @@ export default function BookPage({ params }: { params: Promise<{ id: string }> }
               {book.status === "failed" && <Alert>{book.error ?? "Processing failed."}</Alert>}
               {book.summary && (
                 <>
+                  {isTestSummary(book) && (
+                    <p className="mb-2 text-xs font-medium text-amber-700">
+                      Offline test summary (made without an AI model). It needs to be regenerated.
+                    </p>
+                  )}
                   <p className="font-serif text-[17px] leading-relaxed text-stone-800">{book.summary}</p>
                   <p className="mt-3 text-xs text-stone-400">{wordCount} words</p>
                 </>
